@@ -3,7 +3,7 @@
 //! Работает напрямую с существующими релизами (Windows NSIS/MSI/ZIP, Linux AppImage/DEB/tar.gz, macOS DMG/ZIP)
 //! без необходимости хранить приватные ключи цифровой подписи.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
@@ -149,33 +149,27 @@ fn select_best_asset_for_platform(assets: &[GhAsset]) -> Option<UpdateAssetInfo>
             continue;
         }
         let lower = asset.name.to_lowercase();
-        let mut score: i32 = 0;
-        let (kind, is_installer) = if os == "windows" {
+        let (score, kind, is_installer) = if os == "windows" {
             if lower.ends_with(".exe") {
-                score = 100;
+                let mut s = 100;
                 if lower.contains("setup") || lower.contains("nsis") {
-                    score += 20;
+                    s += 20;
                 }
-                ("exe", true)
+                (s, "exe", true)
             } else if lower.ends_with(".msi") {
-                score = 90;
-                ("msi", true)
+                (90, "msi", true)
             } else if lower.ends_with(".zip") && (lower.contains("win") || lower.contains("portable")) {
-                score = 60;
-                ("zip", false)
+                (60, "zip", false)
             } else {
                 continue;
             }
         } else if os == "linux" {
             if lower.ends_with(".appimage") {
-                score = 100;
-                ("appimage", true)
+                (100, "appimage", true)
             } else if lower.ends_with(".deb") {
-                score = 90;
-                ("deb", true)
+                (90, "deb", true)
             } else if lower.ends_with(".tar.gz") && lower.contains("linux") {
-                score = 55;
-                ("tar.gz", false)
+                (55, "tar.gz", false)
             } else {
                 continue;
             }
@@ -199,11 +193,9 @@ fn select_best_asset_for_platform(assets: &[GhAsset]) -> Option<UpdateAssetInfo>
             };
 
             if lower.ends_with(".dmg") {
-                score = 100 + arch_bonus;
-                ("dmg", true)
+                (100 + arch_bonus, "dmg", true)
             } else if lower.ends_with(".zip") && (lower.contains("mac") || lower.contains("darwin") || is_arm_asset || is_x64_asset) {
-                score = 70 + arch_bonus;
-                ("zip", false)
+                (70 + arch_bonus, "zip", false)
             } else {
                 continue;
             }

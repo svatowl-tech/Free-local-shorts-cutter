@@ -276,7 +276,7 @@ pub fn score_clip_virality(
         .map(|p| p.get_reaction_bonus_between(start_sec, end_sec).0)
         .unwrap_or(0.0);
     let excl_boost = ((exclamations as f64) * 0.06).clamp(0.0, 0.18);
-    let emotion_score = (max_cue_score * 0.48
+    let mut emotion_score = (max_cue_score * 0.48
         + avg_cue_score * 0.24
         + reaction_bonus * 2.2
         + excl_boost)
