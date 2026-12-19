@@ -5,6 +5,8 @@ import {
   downloadModel, 
   deleteModel as ipcDeleteModel,
   cancelModelDownload as ipcCancelModelDownload,
+  addCustomModel as ipcAddCustomModel,
+  removeCustomModel as ipcRemoveCustomModel,
   onModelDownloadProgress, 
   type ModelInfo, 
   type ModelDownloadProgressPayload 
@@ -256,12 +258,21 @@ const createModelsStore = () => {
   let unlistenProgress: (() => void) | null = null;
 
   const selectModel = (model: ModelInfo) => {
+    const targetPath = model.is_custom && model.local_path
+      ? model.local_path
+      : joinRelativePath('models', model.filename);
     if (model.category === 'whisper') {
-      pipelineStore.updateConfig({ asr_model_path: joinRelativePath('models', model.filename) });
+      pipelineStore.updateConfig({ asr_model_path: targetPath });
     } else if (model.category === 'llm') {
-      pipelineStore.updateConfig({ text_engine: 'llama', text_model_name: model.filename });
+      const llmTarget = model.is_custom && model.local_path ? model.local_path : model.filename;
+      pipelineStore.updateConfig({
+        text_engine: 'llama',
+        text_model_name: llmTarget,
+        verifier_model_name: llmTarget,
+        smm_model_name: llmTarget
+      });
     } else if (model.category === 'vision') {
-      pipelineStore.updateConfig({ vision_model_path: joinRelativePath('models', model.filename) });
+      pipelineStore.updateConfig({ vision_model_path: targetPath });
     }
   };
 
@@ -473,7 +484,11 @@ const createModelsStore = () => {
 
     try {
       if (isTauri) {
-        await ipcDeleteModel(modelId);
+        if (targetModel?.is_custom) {
+          await ipcRemoveCustomModel(modelId);
+        } else {
+          await ipcDeleteModel(modelId);
+        }
       }
 
       update(s => {
@@ -482,9 +497,11 @@ const createModelsStore = () => {
         const nextDownloads = { ...s.downloads };
         delete nextDownloads[modelId];
 
-        const nextModels = s.models.map(m =>
-          m.id === modelId ? { ...m, exists: false, local_path: '' } : m
-        );
+        const nextModels = targetModel?.is_custom
+          ? s.models.filter(m => m.id !== modelId)
+          : s.models.map(m =>
+              m.id === modelId ? { ...m, exists: false, local_path: '' } : m
+            );
 
         // Если удаленная модель была выбрана как активная — переключаем на другую скачанную модель той же категории
         if (targetModel) {
@@ -495,10 +512,12 @@ const createModelsStore = () => {
 
           if (targetModel.category === 'whisper' && pipeState.config.asr_model_path?.includes(targetModel.filename)) {
             pipelineStore.updateConfig({
-              asr_model_path: sameCategoryInstalled ? `models/${sameCategoryInstalled.filename}` : 'models/ggml-base.bin'
+              asr_model_path: sameCategoryInstalled ? (sameCategoryInstalled.is_custom && sameCategoryInstalled.local_path ? sameCategoryInstalled.local_path : `models/${sameCategoryInstalled.filename}`) : 'models/ggml-base.bin'
             });
           } else if (targetModel.category === 'llm') {
-            const fallbackFilename = sameCategoryInstalled ? sameCategoryInstalled.filename : 'Vikhr-Qwen-2.5-1.5B-Instruct.Q4_K_M.gguf';
+            const fallbackFilename = sameCategoryInstalled
+              ? (sameCategoryInstalled.is_custom && sameCategoryInstalled.local_path ? sameCategoryInstalled.local_path : sameCategoryInstalled.filename)
+              : 'Vikhr-Qwen-2.5-1.5B-Instruct.Q4_K_M.gguf';
             const nextLlmPatch: Record<string, string> = {};
             if (pipeState.config.text_model_name?.includes(targetModel.filename)) {
               nextLlmPatch.text_model_name = fallbackFilename;
@@ -543,12 +562,58 @@ const createModelsStore = () => {
     }
   };
 
+  const addCustom = async (params: {
+    name: string;
+    category: 'whisper' | 'llm' | 'vision';
+    filePath: string;
+    mmprojPath?: string | null;
+  }): Promise<ModelInfo | null> => {
+    const isTauri = isTauriRuntime();
+    update(s => ({ ...s, error: null }));
+
+    if (!isTauri) {
+      const parts = params.filePath.split(/[\\/]/);
+      const fname = parts[parts.length - 1] || 'custom-model.gguf';
+      const mock: ModelInfo = {
+        id: `custom-${params.category}-${Date.now()}`,
+        name: params.name.trim() || fname,
+        filename: fname,
+        url: '',
+        size_mb: 512,
+        description: `Пользовательская модель: ${params.filePath}`,
+        category: params.category,
+        params: 'Своя',
+        exists: true,
+        local_path: params.filePath,
+        is_custom: true,
+        custom_mmproj_path: params.mmprojPath || null
+      };
+      update(s => ({ ...s, models: [...s.models, mock] }));
+      selectModel(mock);
+      return mock;
+    }
+
+    try {
+      const added = await ipcAddCustomModel(params);
+      const fresh = await getModelsStatus();
+      update(s => ({ ...s, models: fresh }));
+      if (added.exists) {
+        selectModel(added);
+      }
+      return added;
+    } catch (err: unknown) {
+      update(s => ({ ...s, error: formatErrorMessage(err) }));
+      return null;
+    }
+  };
+
   return {
     subscribe,
     init,
     startDownload,
     cancelDownload,
     removeModel,
+    addCustom,
     selectModel,
     cleanup: () => {
       if (unlistenProgress) {

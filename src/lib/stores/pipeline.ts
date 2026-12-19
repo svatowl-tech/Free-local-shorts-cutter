@@ -29,6 +29,7 @@ import {
   hasDirectorySeparator,
   formatErrorMessage
 } from '../utils/path';
+import { DEFAULT_SUBTITLE_STYLE, DEFAULT_VISUAL_CONFIG } from '../clipVisualPresets';
 
 export interface SelectedVideo {
   name: string;
@@ -91,15 +92,12 @@ const DEFAULT_CONFIG: PipelineConfig = {
   openai_model: 'gpt-4o-mini',
   openai_profile_id: '',
   output_dir: 'output_cuts/',
-  subtitle_style: {
-    font_name: 'Arial',
-    font_size: 18,
-    color: '#FFFFFF',
-    placement: 'bottom'
-  },
+  subtitle_style: { ...DEFAULT_SUBTITLE_STYLE },
+  visual_config: { ...DEFAULT_VISUAL_CONFIG },
   mode: 'confirm',
   ai_prompt: '',
-  distribute_evenly: true
+  distribute_evenly: true,
+  enable_virality_rerank: true
 };
 
 function sanitizeLlmModelName(name: string | undefined): string {
@@ -135,11 +133,18 @@ function loadInitialConfig(): PipelineConfig {
       max_clips_count: typeof parsed.max_clips_count === 'number' ? parsed.max_clips_count : DEFAULT_CONFIG.max_clips_count,
       ai_prompt: typeof parsed.ai_prompt === 'string' ? parsed.ai_prompt : DEFAULT_CONFIG.ai_prompt,
       distribute_evenly: typeof parsed.distribute_evenly === 'boolean' ? parsed.distribute_evenly : DEFAULT_CONFIG.distribute_evenly,
+      enable_virality_rerank: typeof parsed.enable_virality_rerank === 'boolean' ? parsed.enable_virality_rerank : true,
       subtitle_style: {
-        font_name: parsed.subtitle_style?.font_name || DEFAULT_CONFIG.subtitle_style!.font_name,
-        font_size: parsed.subtitle_style?.font_size || DEFAULT_CONFIG.subtitle_style!.font_size,
-        color: parsed.subtitle_style?.color || DEFAULT_CONFIG.subtitle_style!.color,
-        placement: parsed.subtitle_style?.placement || DEFAULT_CONFIG.subtitle_style!.placement
+        ...DEFAULT_SUBTITLE_STYLE,
+        ...(parsed.subtitle_style || {}),
+        font_name: parsed.subtitle_style?.font_name || DEFAULT_SUBTITLE_STYLE.font_name,
+        font_size: parsed.subtitle_style?.font_size || DEFAULT_SUBTITLE_STYLE.font_size,
+        color: parsed.subtitle_style?.color || DEFAULT_SUBTITLE_STYLE.color,
+        placement: parsed.subtitle_style?.placement || DEFAULT_SUBTITLE_STYLE.placement
+      },
+      visual_config: {
+        ...DEFAULT_VISUAL_CONFIG,
+        ...(parsed.visual_config || {})
       }
     };
   } catch (err: unknown) {
@@ -330,6 +335,9 @@ const createPipelineStore = () => {
           : '⏱ Распределение по хронометражу: строгий рейтинг лучших моментов',
         'Pipeline'
       );
+      if (state.config.enable_virality_rerank !== false) {
+        addLog('📈 Многофакторный рейтинг виральности и удержания: хук, темп речи, развязка и триграммная диверсификация применены', 'Pipeline');
+      }
       addLog('🇷🇺 [2-я проверка ИИ] Запуск финальной редактуры готовых фрагментов на связность, юмор и отсев бреда через русскую модель Vikhr...', 'LLM');
       addLog('✓ Итог 2-й проверки готовых фрагментов: одобрено 3 связных и интересных клипа, отбраковано 2 (скукота / обрыв мысли).', 'Pipeline');
       addLog('✓ Аудио-выравнивание границ по тихим местам (окно до ±2.5с): скорректировано 3/3 клипов, добавлены экшн-пики', 'Audio');

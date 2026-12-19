@@ -2131,11 +2131,10 @@ async fn run_llama_cli(
     let prompt_file = std::env::temp_dir().join(format!("vc_llama_prompt_{}_{}.txt", std::process::id(), ts));
     tokio::fs::write(&prompt_file, prompt.as_bytes()).await.map_err(AppError::Io)?;
 
-    let ngl_val = if use_gpu { "99" } else { "0" };
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8))
-        .unwrap_or(4)
-        .to_string();
+    let rt_settings = crate::runtime_settings::load_runtime_settings(app_handle);
+    let (eff_gpu, ngl_owned) = crate::runtime_settings::effective_gpu_config(&rt_settings, use_gpu);
+    let threads = crate::runtime_settings::effective_cpu_threads(&rt_settings).to_string();
+    let ctx_size = crate::runtime_settings::effective_context_size(&rt_settings, 2048);
 
     // Динамический лимит токенов пропорционально размеру пакета + стоп-токены `<|im_end|>`, `<|end|>`
     // ВАЖНО: НЕ используем `-r "]"` в качестве стоп-токена CLI, чтобы модель не обрывалась на первой же скобке
@@ -2145,30 +2144,40 @@ async fn run_llama_cli(
     let mut cmd = sidecar_command
         .env("PATH", crate::logger::build_sidecar_env_path(app_handle));
 
-    // КРИТИЧЕСКОЕ ИСПРАВЛЕНИЕ:
-    // В CUDA-сборке llama-cli простой флаг `-ngl 0` всё равно инициализирует `ggml_cuda_init` и выполняет матричные
-    // операции на GPU, что на некоторых видеокартах/квантах вызывает мусорную генерацию токенов.
-    // При `use_gpu == false` принудительно скрываем CUDA-устройства через `CUDA_VISIBLE_DEVICES=""` для 100% чистого CPU-расчета!
-    if !use_gpu {
-        cmd = cmd
-            .env("CUDA_VISIBLE_DEVICES", "")
-            .env("GGML_CUDA_NO_PINNED", "1");
+    for (k, v) in crate::runtime_settings::backend_env_overrides(&rt_settings, eff_gpu) {
+        cmd = cmd.env(k, v);
     }
 
-    let cmd = cmd.args([
-        "-m", model_path,
-        "-f", &prompt_file.to_string_lossy(),
-        "-c", "4096",
-        "-ngl", ngl_val,
-        "-t", &threads,
-        "-n", &max_tokens,
-        "-r", "<|im_end|>",
-        "-r", "<|end|>",
-        "-r", "<|eot_id|>",
-        "--temp", "0.22",
-        "--repeat-penalty", "1.15",
-        "--no-display-prompt",
-    ]);
+    let mut args = vec![
+        "-m".to_string(),
+        model_path.to_string(),
+        "-f".to_string(),
+        prompt_file.to_string_lossy().to_string(),
+        "-c".to_string(),
+        ctx_size,
+        "-ngl".to_string(),
+        ngl_owned,
+        "-t".to_string(),
+        threads,
+        "-n".to_string(),
+        max_tokens,
+        "-r".to_string(),
+        "<|im_end|>".to_string(),
+        "-r".to_string(),
+        "<|end|>".to_string(),
+        "-r".to_string(),
+        "<|eot_id|>".to_string(),
+        "--temp".to_string(),
+        "0.22".to_string(),
+        "--repeat-penalty".to_string(),
+        "1.15".to_string(),
+        "--no-display-prompt".to_string(),
+    ];
+    if let Ok(extra) = crate::runtime_settings::parse_safe_extra_llama_args(&rt_settings.extra_llama_args) {
+        args.extend(extra);
+    }
+
+    let cmd = cmd.args(args);
 
     let (mut rx, child) = match cmd.spawn() {
         Ok(pair) => pair,
@@ -4545,12 +4554,31 @@ pub fn build_smm_input_for_clip(
         context_parts.join(" | ")
     };
 
-    // Визуальные действия из анализатора сцен (с автоматической локализацией на русский язык)
-    let mut vis_parts = Vec::new();
+    // Визуальные теги и действия из анализатора сцен (приоритет структурированной оценке VisionAssessment)
+    let mut vis_parts: Vec<String> = Vec::new();
     for sc in scenes {
-        if (clip_type != "shorts" || (sc.timestamp_sec >= start_sec - 4.0 && sc.timestamp_sec <= end_sec + 4.0))
-            && !sc.description.trim().is_empty()
-        {
+        let in_window = clip_type != "shorts"
+            || (sc.timestamp_sec >= start_sec - 4.0 && sc.timestamp_sec <= end_sec + 4.0);
+        if !in_window {
+            continue;
+        }
+        if let Some(ref va) = sc.vision_assessment {
+            for ru_tag in crate::analyzer::vision_assessment_to_ru_tags(va) {
+                let tag_str = ru_tag.to_string();
+                if !vis_parts.contains(&tag_str) {
+                    vis_parts.push(tag_str);
+                }
+            }
+            if vis_parts.is_empty() && !va.summary.trim().is_empty() {
+                let ru_vis = localize_visual_description_to_ru(&va.summary);
+                if !vis_parts.contains(&ru_vis) {
+                    vis_parts.push(ru_vis);
+                }
+            }
+            if vis_parts.len() >= 3 {
+                break;
+            }
+        } else if !sc.description.trim().is_empty() {
             let ru_vis = localize_visual_description_to_ru(&sc.description);
             if !vis_parts.contains(&ru_vis) {
                 vis_parts.push(ru_vis);
@@ -4720,46 +4748,48 @@ async fn run_llama_cli_smm(
     let prompt_file = std::env::temp_dir().join(format!("vc_smm_prompt_{}_{}.txt", std::process::id(), ts));
     tokio::fs::write(&prompt_file, prompt.as_bytes()).await.map_err(AppError::Io)?;
 
-    let ngl_val = if use_gpu { "99" } else { "0" };
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8))
-        .unwrap_or(4)
-        .to_string();
+    let rt_settings = crate::runtime_settings::load_runtime_settings(app_handle);
+    let (eff_gpu, ngl_owned) = crate::runtime_settings::effective_gpu_config(&rt_settings, use_gpu);
+    let threads = crate::runtime_settings::effective_cpu_threads(&rt_settings).to_string();
+    let ctx_size = crate::runtime_settings::effective_context_size(&rt_settings, 2048);
 
     let mut cmd = sidecar_command.env("PATH", crate::logger::build_sidecar_env_path(app_handle));
-    if !use_gpu {
-        cmd = cmd
-            .env("CUDA_VISIBLE_DEVICES", "")
-            .env("GGML_CUDA_NO_PINNED", "1");
+    for (k, v) in crate::runtime_settings::backend_env_overrides(&rt_settings, eff_gpu) {
+        cmd = cmd.env(k, v);
     }
 
-    let cmd = cmd.args([
-        "-m",
-        model_path,
-        "-f",
-        &prompt_file.to_string_lossy(),
-        "-c",
-        "4096",
-        "-ngl",
-        ngl_val,
-        "-t",
-        &threads,
-        "-n",
-        "384",
-        "-r",
-        "</SMM>",
-        "-r",
-        "<|im_end|>",
-        "-r",
-        "<|end|>",
-        "--temp",
-        "0.42",
-        "--top-p",
-        "0.90",
-        "--repeat-penalty",
-        "1.18",
-        "--no-display-prompt",
-    ]);
+    let mut args = vec![
+        "-m".to_string(),
+        model_path.to_string(),
+        "-f".to_string(),
+        prompt_file.to_string_lossy().to_string(),
+        "-c".to_string(),
+        ctx_size,
+        "-ngl".to_string(),
+        ngl_owned,
+        "-t".to_string(),
+        threads,
+        "-n".to_string(),
+        "384".to_string(),
+        "-r".to_string(),
+        "</SMM>".to_string(),
+        "-r".to_string(),
+        "<|im_end|>".to_string(),
+        "-r".to_string(),
+        "<|end|>".to_string(),
+        "--temp".to_string(),
+        "0.42".to_string(),
+        "--top-p".to_string(),
+        "0.90".to_string(),
+        "--repeat-penalty".to_string(),
+        "1.18".to_string(),
+        "--no-display-prompt".to_string(),
+    ];
+    if let Ok(extra) = crate::runtime_settings::parse_safe_extra_llama_args(&rt_settings.extra_llama_args) {
+        args.extend(extra);
+    }
+
+    let cmd = cmd.args(args);
 
     let (mut rx, child) = match cmd.spawn() {
         Ok(pair) => pair,
@@ -5493,6 +5523,23 @@ pub fn build_deterministic_smm_copy(input: &SmmGenerationInput) -> (String, Stri
                     tags.push(tag);
                 }
             }
+        }
+    }
+
+    let vis_lower = input.visual_actions.to_lowercase();
+    let vis_hashtags: &[(&str, &str)] = &[
+        ("экшен", "#экшен"),
+        ("бой", "#бой"),
+        ("эмоциональн", "#эмоции"),
+        ("эмоции", "#эмоции"),
+        ("шок", "#шок"),
+        ("диалог", "#диалог"),
+        ("график", "#графики"),
+        ("интерфейс", "#разбор"),
+    ];
+    for &(needle, htag) in vis_hashtags {
+        if vis_lower.contains(needle) && !tags.iter().any(|t| t.eq_ignore_ascii_case(htag)) {
+            tags.push(htag.to_string());
         }
     }
 

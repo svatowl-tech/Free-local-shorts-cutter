@@ -2803,10 +2803,17 @@ pub async fn transcribe_audio(
     // -wt 0.05: порог вероятности таймкода слова (устраняет растягивание начала субтитра на предшествующую тишину/музыку)
     // -ml 90 -sow: в whisper.cpp -ml измеряется в байтах UTF-8 (90 байт = ~45 русских букв) + разбиение строго по целым словам (-sow)
     // -pp: вывод процентов прогресса
-    let command = command
-        .env("PATH", crate::logger::build_sidecar_env_path(&app_handle))
-        .args([
+    let rt_settings = crate::runtime_settings::load_runtime_settings(&app_handle);
+    let whisper_threads = crate::runtime_settings::effective_cpu_threads(&rt_settings).to_string();
+    let (eff_gpu, _) = crate::runtime_settings::effective_gpu_config(&rt_settings, true);
+    let mut cmd_builder = command.env("PATH", crate::logger::build_sidecar_env_path(&app_handle));
+    for (k, v) in crate::runtime_settings::backend_env_overrides(&rt_settings, eff_gpu) {
+        cmd_builder = cmd_builder.env(k, v);
+    }
+
+    let command = cmd_builder.args([
             "-m", &model.to_string_lossy(),
+            "-t", &whisper_threads,
             "-l", "ru",
             "-mc", "0",
             "-et", "2.2",
@@ -2962,11 +2969,20 @@ pub async fn transcribe_short_wav_with_whisper(
     let expected_srt = PathBuf::from(format!("{}.srt", base_out));
     let _ = tokio::fs::remove_file(&expected_srt).await;
 
-    let output = command
-        .env("PATH", crate::logger::build_sidecar_env_path(app_handle))
+    let rt_settings = crate::runtime_settings::load_runtime_settings(app_handle);
+    let whisper_threads = crate::runtime_settings::effective_cpu_threads(&rt_settings).to_string();
+    let (eff_gpu, _) = crate::runtime_settings::effective_gpu_config(&rt_settings, true);
+    let mut cmd_builder = command.env("PATH", crate::logger::build_sidecar_env_path(app_handle));
+    for (k, v) in crate::runtime_settings::backend_env_overrides(&rt_settings, eff_gpu) {
+        cmd_builder = cmd_builder.env(k, v);
+    }
+
+    let output = cmd_builder
         .args([
             "-m",
             &model.to_string_lossy(),
+            "-t",
+            &whisper_threads,
             "-l",
             "ru",
             "-mc",

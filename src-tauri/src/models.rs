@@ -27,6 +27,54 @@ pub struct ModelInfo {
     pub mmproj_url: Option<String>,
     #[serde(default)]
     pub mmproj_size_mb: Option<f64>,
+    #[serde(default)]
+    pub is_custom: bool,
+    #[serde(default)]
+    pub custom_mmproj_path: Option<String>,
+}
+
+/// Запись о пользовательской модели, добавленной вручную по пути на диске (без копирования файла)
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CustomModelEntry {
+    pub id: String,
+    pub name: String,
+    pub category: String, // "whisper" | "llm" | "vision"
+    pub file_path: String,
+    #[serde(default)]
+    pub mmproj_path: Option<String>,
+    #[serde(default)]
+    pub size_mb: f64,
+    #[serde(default)]
+    pub mmproj_size_mb: Option<f64>,
+}
+
+fn get_custom_models_file(app_handle: &AppHandle) -> PathBuf {
+    let base = app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("VideoCutterPro"));
+    base.join("custom_models.json")
+}
+
+pub fn load_custom_models(app_handle: &AppHandle) -> Vec<CustomModelEntry> {
+    let path = get_custom_models_file(app_handle);
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(list) = serde_json::from_str::<Vec<CustomModelEntry>>(&raw) {
+            return list;
+        }
+    }
+    Vec::new()
+}
+
+fn save_custom_models(app_handle: &AppHandle, list: &[CustomModelEntry]) -> AppResult<()> {
+    let path = get_custom_models_file(app_handle);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(AppError::Io)?;
+    }
+    let json = serde_json::to_string_pretty(list)
+        .map_err(|e| AppError::Anyhow(anyhow::anyhow!("Ошибка сохранения списка моделей: {}", e)))?;
+    std::fs::write(&path, json).map_err(AppError::Io)?;
+    Ok(())
 }
 
 impl ModelInfo {
@@ -54,6 +102,8 @@ impl ModelInfo {
             mmproj_filename: None,
             mmproj_url: None,
             mmproj_size_mb: None,
+            is_custom: false,
+            custom_mmproj_path: None,
         }
     }
 
@@ -83,6 +133,8 @@ impl ModelInfo {
             mmproj_filename: Some(mmproj_filename.to_string()),
             mmproj_url: Some(mmproj_url.to_string()),
             mmproj_size_mb: Some(mmproj_size_mb),
+            is_custom: false,
+            custom_mmproj_path: None,
         }
     }
 }
@@ -123,6 +175,15 @@ fn is_dir_writable(dir: &Path) -> bool {
 
 /// Возвращает гарантированно доступную для записи папку хранения моделей
 pub fn get_models_dir(app_handle: &AppHandle) -> PathBuf {
+    // 0. Пользовательская папка моделей из вкладки «Настройки запуска»
+    let settings = crate::runtime_settings::load_runtime_settings(app_handle);
+    if let Some(ref custom_dir) = settings.custom_models_dir {
+        let custom_path = PathBuf::from(custom_dir);
+        if is_dir_writable(&custom_path) {
+            return custom_path;
+        }
+    }
+
     // 1. Приоритет: системная пользовательская директория AppData (всегда доступна для записи и удаления на Windows/macOS/Linux)
     if let Ok(app_data) = app_handle.path().app_data_dir() {
         let data_models = app_data.join("models");
@@ -160,6 +221,13 @@ pub fn get_models_dir(app_handle: &AppHandle) -> PathBuf {
 /// Возвращает список всех потенциальных директорий, где могут лежать модели
 fn get_candidate_model_dirs(app_handle: &AppHandle) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    let settings = crate::runtime_settings::load_runtime_settings(app_handle);
+    if let Some(ref custom_dir) = settings.custom_models_dir {
+        let custom_path = PathBuf::from(custom_dir);
+        if !custom_dir.trim().is_empty() {
+            dirs.push(custom_path);
+        }
+    }
     if let Ok(app_data) = app_handle.path().app_data_dir() {
         dirs.push(app_data.join("models"));
     }
@@ -252,6 +320,22 @@ pub fn resolve_model_path(app_handle: &AppHandle, model_name_or_path: &str) -> O
         return Some(p);
     }
     let filename = p.file_name().and_then(|f| f.to_str()).unwrap_or(trimmed);
+
+    // Проверяем пользовательские модели, зарегистрированные по произвольному пути на диске
+    for custom in load_custom_models(app_handle) {
+        let c_path = PathBuf::from(&custom.file_path);
+        let c_name = c_path
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or("");
+        if custom.id == trimmed || c_name.eq_ignore_ascii_case(filename) || custom.file_path == trimmed {
+            if is_valid_model_file(&c_path) {
+                log::info!("Найдена пользовательская модель: {}", c_path.display());
+                return Some(c_path);
+            }
+        }
+    }
+
     let search_filenames = expand_model_aliases(filename);
     let candidate_dirs = get_candidate_model_dirs(app_handle);
 
@@ -268,8 +352,29 @@ pub fn resolve_model_path(app_handle: &AppHandle, model_name_or_path: &str) -> O
     None
 }
 
-/// Поиск парного проектора mmproj для Vision-модели (Moondream2, LLaVA Phi-3 Mini)
+/// Поиск парного проектора mmproj для Vision-модели (Moondream2, LLaVA Phi-3 Mini, или пользовательская модель)
 pub fn resolve_mmproj_for_model(app_handle: &AppHandle, model_path: &Path) -> Option<PathBuf> {
+    // 0. Проверяем явно указанный mmproj у пользовательской Vision-модели
+    let model_str = model_path.to_string_lossy();
+    let model_fname = model_path.file_name().and_then(|f| f.to_str()).unwrap_or("");
+    for custom in load_custom_models(app_handle) {
+        if custom.category == "vision" {
+            let c_fname = Path::new(&custom.file_path)
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or("");
+            if custom.file_path == model_str.as_ref() || (!model_fname.is_empty() && c_fname.eq_ignore_ascii_case(model_fname)) {
+                if let Some(ref proj_str) = custom.mmproj_path {
+                    let proj_path = PathBuf::from(proj_str);
+                    if is_valid_model_file(&proj_path) {
+                        log::info!("Найден пользовательский mmproj проектор: {}", proj_path.display());
+                        return Some(proj_path);
+                    }
+                }
+            }
+        }
+    }
+
     let parent = model_path.parent();
     let model_stem = model_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let lower_stem = model_stem.to_lowercase();
@@ -326,6 +431,18 @@ pub fn resolve_vision_model_and_projector(
         }
     }
 
+    for custom in load_custom_models(app_handle)
+        .into_iter()
+        .filter(|m| m.category == "vision")
+    {
+        let m_path = PathBuf::from(&custom.file_path);
+        if is_valid_model_file(&m_path) {
+            if let Some(proj) = resolve_mmproj_for_model(app_handle, &m_path) {
+                return Some((m_path, proj));
+            }
+        }
+    }
+
     for m in get_all_models_config()
         .into_iter()
         .filter(|m| m.category == "vision")
@@ -349,6 +466,16 @@ pub fn resolve_any_whisper_model(app_handle: &AppHandle, preferred: Option<&str>
             if let Some(found) = resolve_model_path(app_handle, pref) {
                 return Some(found);
             }
+        }
+    }
+    for custom in load_custom_models(app_handle)
+        .into_iter()
+        .filter(|m| m.category == "whisper")
+        .rev()
+    {
+        let p = PathBuf::from(&custom.file_path);
+        if is_valid_model_file(&p) {
+            return Some(p);
         }
     }
     for m in get_all_models_config()
@@ -715,6 +842,89 @@ pub fn get_all_models_config() -> Vec<ModelInfo> {
     ]
 }
 
+fn custom_entry_to_model_info(app_handle: &AppHandle, entry: &CustomModelEntry) -> ModelInfo {
+    let file_path = PathBuf::from(&entry.file_path);
+    let filename = file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("custom-model")
+        .to_string();
+    let main_ok = is_valid_model_file(&file_path);
+    let actual_size_mb = if let Ok(meta) = std::fs::metadata(&file_path) {
+        (meta.len() as f64) / (1024.0 * 1024.0)
+    } else {
+        entry.size_mb
+    };
+
+    let (mmproj_filename, mmproj_size_mb, mmproj_ready) = if entry.category == "vision" {
+        if let Some(ref proj_str) = entry.mmproj_path {
+            let pp = PathBuf::from(proj_str);
+            let p_name = pp
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string());
+            let p_ok = is_valid_model_file(&pp);
+            let p_sz = std::fs::metadata(&pp)
+                .map(|m| (m.len() as f64) / (1024.0 * 1024.0))
+                .ok()
+                .or(entry.mmproj_size_mb);
+            (p_name, p_sz, p_ok)
+        } else {
+            let auto_found = if main_ok {
+                resolve_mmproj_for_model(app_handle, &file_path)
+            } else {
+                None
+            };
+            (
+                auto_found
+                    .as_ref()
+                    .and_then(|p| p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string())),
+                auto_found
+                    .as_ref()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map(|m| (m.len() as f64) / (1024.0 * 1024.0)),
+                auto_found.is_some(),
+            )
+        }
+    } else {
+        (None, None, true)
+    };
+
+    let exists = main_ok && (entry.category != "vision" || mmproj_ready);
+    let description = if !main_ok {
+        format!("Файл не найден на диске: {}", entry.file_path)
+    } else if entry.category == "vision" && !mmproj_ready {
+        format!(
+            "Основной файл найден ({}), но не обнаружен проектор mmproj.",
+            entry.file_path
+        )
+    } else {
+        format!("Пользовательская модель: {}", entry.file_path)
+    };
+
+    ModelInfo {
+        id: entry.id.clone(),
+        name: entry.name.clone(),
+        filename,
+        url: String::new(),
+        size_mb: actual_size_mb,
+        description,
+        category: entry.category.clone(),
+        params: "Своя".to_string(),
+        exists,
+        local_path: if main_ok {
+            entry.file_path.clone()
+        } else {
+            String::new()
+        },
+        mmproj_filename,
+        mmproj_url: None,
+        mmproj_size_mb,
+        is_custom: true,
+        custom_mmproj_path: entry.mmproj_path.clone(),
+    }
+}
+
 #[tauri::command]
 pub async fn get_models_status(app_handle: AppHandle) -> AppResult<Vec<ModelInfo>> {
     let mut configured_models = get_all_models_config();
@@ -740,7 +950,152 @@ pub async fn get_models_status(app_handle: AppHandle) -> AppResult<Vec<ModelInfo
         }
     }
 
+    for custom in load_custom_models(&app_handle) {
+        configured_models.push(custom_entry_to_model_info(&app_handle, &custom));
+    }
+
     Ok(configured_models)
+}
+
+#[tauri::command]
+pub async fn add_custom_model(
+    app_handle: AppHandle,
+    name: String,
+    category: String,
+    file_path: String,
+    mmproj_path: Option<String>,
+) -> AppResult<ModelInfo> {
+    let cat = category.trim().to_lowercase();
+    if !matches!(cat.as_str(), "whisper" | "llm" | "vision") {
+        return Err(AppError::Anyhow(anyhow::anyhow!(
+            "Неизвестная категория модели: {}. Выберите whisper, llm или vision.",
+            category
+        )));
+    }
+
+    let trimmed_path = file_path.trim().to_string();
+    let path_buf = PathBuf::from(&trimmed_path);
+    if !path_buf.exists() || !path_buf.is_file() {
+        return Err(AppError::Anyhow(anyhow::anyhow!(
+            "Файл модели не найден: {}",
+            trimmed_path
+        )));
+    }
+
+    let ext = path_buf
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let valid_ext = if cat == "whisper" {
+        matches!(ext.as_str(), "bin" | "gguf")
+    } else {
+        ext == "gguf"
+    };
+    if !valid_ext {
+        return Err(AppError::Anyhow(anyhow::anyhow!(
+            "Неподдерживаемый формат файла (.{}). Для {} ожидается {}.",
+            ext,
+            cat,
+            if cat == "whisper" { ".bin или .gguf" } else { ".gguf" }
+        )));
+    }
+
+    let meta = std::fs::metadata(&path_buf).map_err(AppError::Io)?;
+    if meta.len() < 1_000_000 {
+        return Err(AppError::Anyhow(anyhow::anyhow!(
+            "Файл слишком мал ({} байт) — похоже на повреждённый или пустой файл.",
+            meta.len()
+        )));
+    }
+    let size_mb = (meta.len() as f64) / (1024.0 * 1024.0);
+
+    let clean_mmproj = mmproj_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut mmproj_size_mb = None;
+    if cat == "vision" {
+        if let Some(ref proj_str) = clean_mmproj {
+            let proj_buf = PathBuf::from(proj_str);
+            if !is_valid_model_file(&proj_buf) {
+                return Err(AppError::Anyhow(anyhow::anyhow!(
+                    "Файл проектора mmproj не найден или повреждён: {}",
+                    proj_str
+                )));
+            }
+            mmproj_size_mb = std::fs::metadata(&proj_buf)
+                .ok()
+                .map(|m| (m.len() as f64) / (1024.0 * 1024.0));
+        }
+    }
+
+    let display_name = {
+        let t = name.trim();
+        if t.is_empty() {
+            path_buf
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Своя модель")
+                .to_string()
+        } else {
+            t.to_string()
+        }
+    };
+
+    let mut list = load_custom_models(&app_handle);
+    if list.iter().any(|c| c.file_path == trimmed_path && c.category == cat) {
+        return Err(AppError::Anyhow(anyhow::anyhow!(
+            "Этот файл модели уже добавлен в список."
+        )));
+    }
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let entry = CustomModelEntry {
+        id: format!("custom-{}-{}", cat, ts),
+        name: display_name,
+        category: cat,
+        file_path: trimmed_path,
+        mmproj_path: if category.trim().eq_ignore_ascii_case("vision") {
+            clean_mmproj
+        } else {
+            None
+        },
+        size_mb,
+        mmproj_size_mb,
+    };
+
+    list.push(entry.clone());
+    save_custom_models(&app_handle, &list)?;
+
+    let info = custom_entry_to_model_info(&app_handle, &entry);
+    crate::logger::emit_log(
+        &app_handle,
+        "Models",
+        "info",
+        &format!("✓ Добавлена пользовательская модель '{}' ({})", info.name, info.local_path),
+    );
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn remove_custom_model(
+    app_handle: AppHandle,
+    model_id: String,
+) -> AppResult<String> {
+    let mut list = load_custom_models(&app_handle);
+    let before = list.len();
+    list.retain(|c| c.id != model_id);
+    if list.len() == before {
+        return Err(AppError::Anyhow(anyhow::anyhow!(
+            "Пользовательская модель с ID '{}' не найдена.",
+            model_id
+        )));
+    }
+    save_custom_models(&app_handle, &list)?;
+    Ok("Модель убрана из списка (исходный файл на диске сохранён).".to_string())
 }
 
 #[tauri::command]
@@ -750,6 +1105,11 @@ pub async fn delete_model(
     model_id: String,
 ) -> AppResult<String> {
     log::info!("Запрос на удаление модели: {}", model_id);
+
+    // Для пользовательских моделей только отвязываем запись из списка, не трогая оригинальный файл на диске
+    if model_id.starts_with("custom-") {
+        return remove_custom_model(app_handle, model_id).await;
+    }
 
     let models = get_all_models_config();
     let model = models

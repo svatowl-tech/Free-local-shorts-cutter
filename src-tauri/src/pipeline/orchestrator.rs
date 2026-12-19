@@ -4,7 +4,7 @@ use tauri::{AppHandle, Emitter};
 use serde::{Deserialize, Serialize};
 use crate::error::AppResult;
 use tokio::sync::broadcast::Receiver;
-use crate::render::{RenderConfig, SubtitleStyle};
+use crate::render::{ClipVisualConfig, RenderConfig, SubtitleStyle};
 
 fn default_true() -> bool {
     true
@@ -35,12 +35,16 @@ pub struct PipelineConfig {
     pub custom_subtitles_path: Option<String>,
     pub selected_characters: Option<Vec<String>>,
     pub subtitle_style: Option<SubtitleStyle>,
+    #[serde(default)]
+    pub visual_config: Option<ClipVisualConfig>,
     pub bumper_config: Option<crate::bumpers::BumperGlobalConfig>,
     pub mode: Option<String>,
     #[serde(default)]
     pub ai_prompt: Option<String>,
     #[serde(default = "default_true")]
     pub distribute_evenly: bool,
+    #[serde(default = "default_true")]
+    pub enable_virality_rerank: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -139,7 +143,11 @@ pub async fn run_pipeline(
 
     let file_stem = video_path.file_stem().and_then(|s| s.to_str()).unwrap_or("extracted");
     let video_parent_dir = video_path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let project_cache_dir = video_parent_dir.join(format!("{}_Проект", file_stem));
+    let project_cache_dir = crate::runtime_settings::resolve_project_cache_dir(
+        &app_handle,
+        video_parent_dir,
+        file_stem,
+    );
     let _ = tokio::fs::create_dir_all(&project_cache_dir).await;
 
     // 1-2. Получение готовых субтитров из кэша проекта или первичная транскрибация через FFmpeg + Whisper
@@ -463,23 +471,39 @@ pub async fn run_pipeline(
     let vision_cache_path = project_cache_dir.join(format!("{}_vision_scenes.json", file_stem));
     let mut cached_scenes_opt: Option<Vec<crate::analyzer::SceneCandidate>> = None;
 
+    let active_vision_profile =
+        crate::analyzer::detect_vision_weight_profile(config.ai_prompt.as_deref());
     if vision_cache_path.exists() {
         if let Ok(raw_vcache) = tokio::fs::read_to_string(&vision_cache_path).await {
             if let Ok(parsed_vcache) = serde_json::from_str::<CachedVisionScenes>(&raw_vcache) {
-                if parsed_vcache.version == 2
+                if parsed_vcache.version == 3
                     && parsed_vcache.vision_model == vision_model_str
                     && !parsed_vcache.scenes.is_empty()
                 {
+                    let structured_cnt = parsed_vcache
+                        .scenes
+                        .iter()
+                        .filter(|s| s.vision_assessment.is_some())
+                        .count();
                     crate::logger::emit_log(
                         &app_handle,
                         "Analyzer",
                         "info",
                         &format!(
-                            "✓ Найдены готовые визуальные сцены Vision AI в кэше проекта ({} сцен). Повторный запуск FFmpeg и Vision AI не требуется!",
-                            parsed_vcache.scenes.len()
+                            "✓ Найдены готовые визуальные сцены Vision AI v3 в кэше ({} сцен, со структурированной оценкой: {}). Профиль «{}» будет применён мгновенно без повторного запуска модели.",
+                            parsed_vcache.scenes.len(),
+                            structured_cnt,
+                            active_vision_profile.label()
                         ),
                     );
                     cached_scenes_opt = Some(parsed_vcache.scenes);
+                } else if parsed_vcache.version < 3 && parsed_vcache.vision_model == vision_model_str {
+                    crate::logger::emit_log(
+                        &app_handle,
+                        "Analyzer",
+                        "info",
+                        "Обновление схемы визуального анализа до v3 (оценки 0–10 и флаги да/нет): однократный пересчёт сцен...",
+                    );
                 }
             }
         }
@@ -489,16 +513,17 @@ pub async fn run_pipeline(
         cached_sc
     } else {
         let vision_model = config.vision_model_path.clone().map(PathBuf::from);
-        let analyzed_sc = crate::analyzer::analyze_video(
+        let analyzed_sc = crate::analyzer::analyze_video_with_prompt(
             video_path.clone(),
             vision_model,
+            config.ai_prompt.as_deref(),
             app_handle.clone(),
             cancel_rx.resubscribe()
         ).await.unwrap_or_default();
 
         if !analyzed_sc.is_empty() {
             let vcache_payload = CachedVisionScenes {
-                version: 2,
+                version: 3,
                 vision_model: vision_model_str,
                 scenes: analyzed_sc.clone(),
             };
@@ -1224,160 +1249,60 @@ pub async fn run_pipeline(
         processed_scenes = unique_scenes;
     }
 
-    // 2. Сбалансированный отбор клипов:
-    // - Резервируем слоты под качественно доработанные клипы 2-го круга
-    // - По переключателю `config.distribute_evenly` распределяем отобранные клипы по сегментам таймлайна
-    let repaired_qualifying: Vec<(f64, f64, f64, String, String, bool, Option<String>)> = processed_scenes
-        .iter()
-        .filter(|cand| cand.5 && cand.2 >= (effective_threshold * 0.85).max(0.12))
-        .cloned()
-        .collect();
+    // 2. ДОПОЛНИТЕЛЬНЫЙ ЭТАП: Многофакторный рейтинг виральности и удержания + итеративный маржинальный отбор (по практикам boCut_)
+    // - Оценивает хук (первые 3.2с), темп речи/активность аудио, дугу напряжения, эмоции, развязку и завершенность
+    // - Итеративно выбирает сцены с штрафом за триграммные повторы и скученность по таймлайну
+    let target_dur_calc = ((min_dur + max_dur) * 0.5).max(8.0);
+    let (mut selected_intervals, virality_report) = crate::virality_ranker::rerank_and_select_clips(
+        processed_scenes.clone(),
+        &fragments,
+        &text_scores,
+        audio_profile_opt.as_ref(),
+        &scenes,
+        config.ai_prompt.as_deref(),
+        effective_limit,
+        effective_threshold,
+        target_dur_calc,
+        min_dur,
+        max_dur,
+        video_duration,
+        config.distribute_evenly,
+        config.enable_virality_rerank,
+    );
 
-    let standard_qualifying: Vec<(f64, f64, f64, String, String, bool, Option<String>)> = processed_scenes
-        .iter()
-        .filter(|cand| !cand.5 && cand.2 >= effective_threshold)
-        .cloned()
-        .collect();
-
-    let mut selected_intervals: Vec<(f64, f64, f64, String, String, bool, Option<String>)> = Vec::new();
-    let max_repaired_slots = if !repaired_qualifying.is_empty() && effective_limit >= 2 {
-        (effective_limit / 3).max(1).min(2).min(repaired_qualifying.len())
-    } else {
-        0
-    };
-
-    for rep in repaired_qualifying.iter().take(max_repaired_slots) {
-        selected_intervals.push(rep.clone());
-    }
-
-    if config.distribute_evenly && video_duration >= 180.0 && effective_limit >= 2 && !standard_qualifying.is_empty() {
-        let buckets = effective_limit.clamp(1, 12);
-        let bucket_len = (video_duration / (buckets as f64)).max(1.0);
-        let global_best = processed_scenes.first().map(|s| s.2).unwrap_or(0.0);
-        let bucket_floor = (global_best * 0.55).max(0.12);
-
-        for b in 0..buckets {
-            if selected_intervals.len() >= effective_limit {
-                break;
-            }
-            let b_start = (b as f64) * bucket_len;
-            let b_end = b_start + bucket_len;
-            if let Some(best_in_bucket) = standard_qualifying
-                .iter()
-                .filter(|cand| cand.0 >= b_start && cand.0 < b_end && cand.2 >= bucket_floor)
-                .filter(|cand| !selected_intervals.iter().any(|s| (s.0 - cand.0).abs() < 2.0))
-                .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
-            {
-                selected_intervals.push(best_in_bucket.clone());
-            }
-        }
-
-        for cand in &standard_qualifying {
-            if selected_intervals.len() >= effective_limit {
-                break;
-            }
-            if !selected_intervals.iter().any(|s| (s.0 - cand.0).abs() < 2.0) {
-                selected_intervals.push(cand.clone());
-            }
-        }
-
+    if config.enable_virality_rerank {
         crate::logger::emit_log(
             &app_handle,
             "Pipeline",
             "info",
             &format!(
-                "⏱ Распределение по хронометражу: равномерный режим ({} сегментов, порог качества сегмента >= {:.2})",
-                buckets, bucket_floor
+                "📈 Многофакторный рейтинг виральности и удержания: ср. индекс {:.2} (хук {:.2}, удержание {:.2}), диверсификация: отведено триграмм-дублей {}, соседних сгустков {}{}",
+                virality_report.avg_composite,
+                virality_report.avg_hook,
+                virality_report.avg_retention,
+                virality_report.trigram_penalized,
+                virality_report.proximity_penalized,
+                if config.distribute_evenly && video_duration >= 180.0 { " | равномерно по таймлайну" } else { "" }
             ),
         );
-    } else if !repaired_qualifying.is_empty() && effective_limit >= 2 {
-        let remaining_slots = effective_limit.saturating_sub(selected_intervals.len());
-        for std in standard_qualifying.iter().take(remaining_slots) {
-            selected_intervals.push(std.clone());
-        }
-    } else {
-        selected_intervals = processed_scenes
-            .iter()
-            .filter(|cand| cand.2 >= effective_threshold)
-            .take(effective_limit)
-            .cloned()
-            .collect();
     }
 
-    if selected_intervals.len() < effective_limit && !repaired_qualifying.is_empty() {
-        for rep in repaired_qualifying.iter().skip(max_repaired_slots) {
-            if selected_intervals.len() >= effective_limit {
-                break;
-            }
-            if !selected_intervals.iter().any(|s| (s.0 - rep.0).abs() < 2.0) {
-                selected_intervals.push(rep.clone());
-            }
-        }
-    }
-    selected_intervals.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-
-    // 2б. Адаптивное пополнение для длинных видео:
-    let min_desired = if is_auto_clips {
-        effective_limit.min(3)
-    } else {
-        (effective_limit / 2).max(2).min(effective_limit)
-    };
-
-    if selected_intervals.len() < min_desired && !processed_scenes.is_empty() {
-        let relaxed_floor = (effective_threshold * 0.75).max(0.10);
-        let needed = effective_limit.saturating_sub(selected_intervals.len());
-        let additional: Vec<(f64, f64, f64, String, String, bool, Option<String>)> = processed_scenes
-            .iter()
-            .filter(|cand| {
-                cand.2 < effective_threshold
-                    && cand.2 >= relaxed_floor
-                    && !selected_intervals.iter().any(|s| (s.0 - cand.0).abs() < 2.0)
-            })
-            .take(needed)
-            .cloned()
-            .collect();
-
-        if !additional.is_empty() {
-            crate::logger::emit_log(
-                &app_handle,
-                "Pipeline",
-                "info",
-                &format!(
-                    "Адаптивная довыборка клипов (найдено {} из {} при пороге {:.2}): порог мягко скорректирован до {:.2} (+{} сцен).",
-                    selected_intervals.len(),
-                    effective_limit,
-                    effective_threshold,
-                    relaxed_floor,
-                    additional.len()
-                ),
-            );
-            selected_intervals.extend(additional);
-        }
-    }
-
-    // 3. Гарантированный отбор лучших кульминаций: никогда не оставляем список пустым!
-    if selected_intervals.is_empty() && !processed_scenes.is_empty() {
-        let fallback_cap = 4usize.min(effective_limit);
-        selected_intervals = processed_scenes
-            .iter()
-            .take(fallback_cap)
-            .cloned()
-            .collect();
-
+    if virality_report.vision_adjusted_count > 0 {
         crate::logger::emit_log(
             &app_handle,
-            "Pipeline",
+            "Analyzer",
             "info",
             &format!(
-                "Отобрано {} ключевых кульминационных сцен видео (лучший накал серии: {:.2}).",
-                selected_intervals.len(),
-                max_scene_score
+                "👁 Взвешивание Vision AI (профиль «{}»): скорректировано кандидатов {}, штрафов (титры/UI/реклама): {}.",
+                virality_report.vision_profile_label,
+                virality_report.vision_adjusted_count,
+                virality_report.vision_penalized_count
             ),
         );
+        for v_entry in &virality_report.vision_log_entries {
+            crate::logger::emit_log(&app_handle, "Analyzer", "info", v_entry);
+        }
     }
-
-    // Сортируем по времени начала в хронологическом порядке
-    selected_intervals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
     // 4. НОВЫЙ АУДИО-ЭТАП: Мягкая доводка границ выбранных клипов по тихим местам в окне до ±2.5 сек!
     // Гарантирует, что ролик не обрывается на начале или хвосте голосовой фразы, вышедшей за тайминг субтитров,
@@ -1509,23 +1434,18 @@ pub async fn run_pipeline(
     let render_config = RenderConfig {
         vertical_format: config.vertical_format,
         subtitle_style: config.subtitle_style.clone(),
+        visual_config: config.visual_config.clone(),
         hw_accel: true,
     };
 
     let video_parent = video_path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let project_dir = video_parent.join(format!("{}_Проект", file_stem));
-    let default_clips_root = project_dir.join("Готовые клипы");
-    let clips_root = match config.output_dir.as_deref().map(str::trim) {
-        Some(custom) if !custom.is_empty() && custom != "output_cuts/" && custom != "output_cuts" => {
-            let custom_path = PathBuf::from(custom);
-            if custom_path.is_absolute() {
-                custom_path
-            } else {
-                video_parent.join(custom_path)
-            }
-        }
-        _ => default_clips_root,
-    };
+    let default_clips_root = project_cache_dir.join("Готовые клипы");
+    let clips_root = crate::runtime_settings::resolve_clips_output_dir(
+        &app_handle,
+        config.output_dir.as_deref(),
+        video_parent,
+        &default_clips_root,
+    );
     let shorts_dir = clips_root.join("Шортсы");
     let _ = tokio::fs::create_dir_all(&shorts_dir).await;
 
@@ -1629,6 +1549,7 @@ pub async fn run_pipeline(
             srt_path.clone(),
             false, // Хайлайты — ВСЕГДА полноэкранный 16:9 YouTube ролик напрямую из оригинального видео
             config.subtitle_style.clone(),
+            config.visual_config.clone(),
             app_handle.clone(),
             cancel_rx.resubscribe(),
         ).await {

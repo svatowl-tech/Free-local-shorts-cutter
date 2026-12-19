@@ -20,11 +20,23 @@ export interface AnalyzerProgressPayload {
   total_frames: number;
 }
 
+export interface VisionAssessment {
+  action: number;
+  emotion: number;
+  hook: number;
+  is_dialogue: boolean;
+  is_technical: boolean;
+  is_ui_or_ad: boolean;
+  summary: string;
+  parse_mode: string;
+}
+
 export interface SceneCandidate {
   timestamp_sec: number;
   description: string;
   intensity: number;
   actions: string[];
+  vision_assessment?: VisionAssessment;
 }
 
 export interface TranscribeResult {
@@ -37,6 +49,29 @@ export interface SubtitleStyle {
   font_size: number;
   color: string;
   placement: string;
+  style_mode?: 'outline' | 'karaoke_word' | 'box' | 'minimal' | 'srt_legacy';
+  accent_color?: string;
+  outline_color?: string;
+  outline_width?: number;
+  bg_box_color?: string;
+  bg_box_opacity?: number;
+  y_percent?: number;
+  uppercase?: boolean;
+  pop_animation?: boolean;
+}
+
+export interface ClipVisualConfig {
+  preset_id: string;
+  framing_mode: 'smart_crop' | 'blur_backdrop' | 'hybrid_blur';
+  blur_strength: number;
+  blur_dim: number;
+  accent_zoom: boolean;
+  accent_zoom_strength: number;
+  color_contrast: number;
+  color_saturation: number;
+  color_brightness: number;
+  vignette: boolean;
+  normalize_audio: boolean;
 }
 
 export interface OpenAiProfile {
@@ -158,10 +193,12 @@ export interface PipelineConfig {
   custom_subtitles_path?: string | null;
   selected_characters?: string[];
   subtitle_style?: SubtitleStyle;
+  visual_config?: ClipVisualConfig;
   bumper_config?: BumperGlobalConfig;
   mode: 'auto' | 'manual' | 'confirm';
   ai_prompt?: string;
   distribute_evenly?: boolean;
+  enable_virality_rerank?: boolean;
 }
 
 export interface SmmClipMetadata {
@@ -631,6 +668,8 @@ export interface ModelInfo {
   mmproj_filename?: string;
   mmproj_url?: string;
   mmproj_size_mb?: number;
+  is_custom?: boolean;
+  custom_mmproj_path?: string | null;
 }
 
 export interface ModelDownloadProgressPayload {
@@ -673,8 +712,153 @@ export async function cancelModelDownload(modelId: string): Promise<string> {
   }
 }
 
+export async function addCustomModel(params: {
+  name: string;
+  category: 'whisper' | 'llm' | 'vision';
+  filePath: string;
+  mmprojPath?: string | null;
+}): Promise<ModelInfo> {
+  try {
+    return await invoke<ModelInfo>('add_custom_model', {
+      name: params.name,
+      category: params.category,
+      filePath: params.filePath,
+      mmprojPath: params.mmprojPath || null
+    });
+  } catch (err: unknown) {
+    throw new Error(`Ошибка добавления модели: ${formatErrorMessage(err)}`);
+  }
+}
+
+export async function removeCustomModel(modelId: string): Promise<string> {
+  try {
+    return await invoke<string>('remove_custom_model', { modelId });
+  } catch (err: unknown) {
+    throw new Error(`Ошибка отвязки модели: ${formatErrorMessage(err)}`);
+  }
+}
+
 export async function onModelDownloadProgress(callback: (payload: ModelDownloadProgressPayload) => void) {
   return await listen<ModelDownloadProgressPayload>('model-download-progress', (event) => callback(event.payload));
+}
+
+// РАЗДЕЛ: НАСТРОЙКИ ЗАПУСКА И ОБОРУДОВАНИЯ
+export type ComputeBackend = 'auto' | 'cpu' | 'cuda' | 'vulkan';
+
+export interface RuntimeSettings {
+  compute_backend: ComputeBackend;
+  gpu_layers: number;
+  cpu_threads: number;
+  context_size: number;
+  extra_llama_args: string;
+  custom_models_dir: string | null;
+  custom_cache_dir: string | null;
+  custom_output_dir: string | null;
+  auto_check_updates: boolean;
+  github_repo: string;
+  skipped_version: string | null;
+}
+
+export interface DefaultPathsInfo {
+  models_dir: string;
+  cache_dir: string;
+  output_dir: string;
+  settings_file: string;
+  cpu_logical_cores: number;
+}
+
+export async function getRuntimeSettings(): Promise<RuntimeSettings> {
+  return await invoke<RuntimeSettings>('get_runtime_settings');
+}
+
+export async function saveRuntimeSettings(settings: RuntimeSettings): Promise<RuntimeSettings> {
+  try {
+    return await invoke<RuntimeSettings>('save_runtime_settings', { settings });
+  } catch (err: unknown) {
+    throw new Error(formatErrorMessage(err));
+  }
+}
+
+export async function resetRuntimeSettings(): Promise<RuntimeSettings> {
+  try {
+    return await invoke<RuntimeSettings>('reset_runtime_settings');
+  } catch (err: unknown) {
+    throw new Error(formatErrorMessage(err));
+  }
+}
+
+export async function getDefaultAppPaths(): Promise<DefaultPathsInfo> {
+  return await invoke<DefaultPathsInfo>('get_default_app_paths');
+}
+
+// РАЗДЕЛ: АВТООБНОВЛЕНИЕ ЧЕРЕЗ GITHUB RELEASES
+export interface UpdateAssetInfo {
+  name: string;
+  download_url: string;
+  size_bytes: number;
+  is_installer: boolean;
+  kind: string;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_name: string;
+  release_notes: string;
+  release_url: string;
+  published_at: string;
+  skipped: boolean;
+  asset: UpdateAssetInfo | null;
+  github_repo: string;
+  checked_at: number;
+}
+
+export interface UpdateProgressPayload {
+  status: 'checking' | 'downloading' | 'verifying' | 'ready' | 'launching' | 'completed' | 'failed' | 'cancelled';
+  percent: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  message: string;
+  file_path: string | null;
+}
+
+export async function checkForUpdates(
+  repoOverride?: string,
+  ignoreSkipped?: boolean
+): Promise<UpdateCheckResult> {
+  try {
+    return await invoke<UpdateCheckResult>('check_for_updates', {
+      repoOverride: repoOverride || null,
+      ignoreSkipped: Boolean(ignoreSkipped)
+    });
+  } catch (err: unknown) {
+    throw new Error(formatErrorMessage(err));
+  }
+}
+
+export async function downloadAndLaunchUpdate(asset: UpdateAssetInfo): Promise<string> {
+  try {
+    return await invoke<string>('download_and_launch_update', { asset });
+  } catch (err: unknown) {
+    throw new Error(formatErrorMessage(err));
+  }
+}
+
+export async function cancelUpdateDownload(): Promise<void> {
+  await invoke('cancel_update_download');
+}
+
+export async function skipUpdateVersion(version: string | null): Promise<void> {
+  await invoke('skip_update_version', { version });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  await invoke('open_external_url', { url });
+}
+
+export async function onUpdateDownloadProgress(callback: (payload: UpdateProgressPayload) => void) {
+  return await listen<UpdateProgressPayload>('update-download-progress', (event) => callback(event.payload));
 }
 
 export interface VideoMetadata {

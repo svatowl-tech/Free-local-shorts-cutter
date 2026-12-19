@@ -6,13 +6,16 @@
   import { modelsStore } from '../stores/models';
   import { getOpenAiProfiles, saveOpenAiProfiles, fetchOpenAiModels, parseCustomSubtitles, saveBumperConfig, type OpenAiProfile, type SubtitleCharacterInfo } from '../ipc';
   import { isTauriRuntime, joinRelativePath, formatErrorMessage } from '../utils/path';
-  import { ChevronDown, ChevronUp, Settings } from '@lucide/svelte';
+  import { ChevronDown, ChevronUp, Settings, Sparkles } from '@lucide/svelte';
   import BumperModal from './BumperModal.svelte';
+  import ClipStyleModal from './ClipStyleModal.svelte';
+  import { CLIP_VISUAL_PRESETS, resolveClipPreset } from '../clipVisualPresets';
 
   export let onOpenModelManager: () => void = () => {};
 
   let showAdvanced = false;
   let showBumperModal = false;
+  let showClipStyleModal = false;
 
   let savedOpenAiProfiles: OpenAiProfile[] = [];
   let selectedProfileId = '';
@@ -508,6 +511,21 @@
     pipelineStore.updateConfig({ distribute_evenly: checked });
   }
 
+  function handleViralityRerankChange(e: Event) {
+    const checked = (e.target as HTMLInputElement).checked;
+    pipelineStore.updateConfig({ enable_virality_rerank: checked });
+  }
+
+  function handleVisualPresetSelect(e: Event) {
+    const presetId = (e.target as HTMLSelectElement).value;
+    if (presetId === 'custom') return;
+    const preset = resolveClipPreset(presetId);
+    pipelineStore.updateConfig({
+      visual_config: { ...preset.visual },
+      subtitle_style: { ...preset.subtitle }
+    });
+  }
+
   function handleModeChange(mode: 'auto' | 'manual' | 'confirm') {
     pipelineStore.updateConfig({ mode });
   }
@@ -681,6 +699,43 @@
           <Settings class="w-3.5 h-3.5 text-[#5865f2]" />
           <span>Настроить</span>
         </button>
+      </div>
+
+      <!-- Compact Clip Visual Design Preset Row (minimalist, matches Bumper row) -->
+      <div class="flex flex-col gap-2.5 p-3.5 border border-[rgba(226,226,224,0.1)] rounded-[4px] bg-[#0c0c0e]/60">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 min-w-0">
+            <Sparkles class="w-3.5 h-3.5 text-[#5865f2] shrink-0" />
+            <div class="min-w-0">
+              <div class="label-mono text-[#e2e2e4] normal-case tracking-normal text-xs font-medium">Оформление клипов</div>
+              <div class="text-[11px] text-[rgba(226,226,224,0.5)] font-sans truncate">Кадр, задник, цвет и стиль субтитров</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            on:click={() => (showClipStyleModal = true)}
+            disabled={$pipelineStore.status === 'running'}
+            class="px-3 py-1.5 bg-[#5865f2]/20 hover:bg-[#5865f2]/40 border border-[#5865f2]/50 text-[#e2e2e4] font-mono text-xs rounded transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Settings class="w-3.5 h-3.5 text-[#5865f2]" />
+            <span>Настроить</span>
+          </button>
+        </div>
+
+        <select
+          aria-label="Пресет оформления клипов"
+          value={$pipelineStore.config.visual_config?.preset_id || 'standard'}
+          on:change={handleVisualPresetSelect}
+          disabled={$pipelineStore.status === 'running'}
+          class="w-full bg-[#16161a] border border-[rgba(226,226,224,0.15)] rounded-[2px] px-2.5 py-1.5 text-xs text-[#e2e2e4] font-mono focus:border-[#5865f2] focus:outline-none"
+        >
+          {#each CLIP_VISUAL_PRESETS as preset}
+            <option value={preset.id}>{preset.name}</option>
+          {/each}
+          {#if $pipelineStore.config.visual_config?.preset_id === 'custom'}
+            <option value="custom">Свой стиль (настроен вручную)</option>
+          {/if}
+        </select>
       </div>
 
       <!-- Character Filter Section (if custom subtitles are loaded) -->
@@ -1368,6 +1423,23 @@
               </div>
             </div>
           </label>
+
+          <!-- Multi-Factor Virality & Retention Reranking Toggle -->
+          <label class="flex items-start gap-3 p-3 border border-[rgba(226,226,224,0.12)] rounded-[3px] cursor-pointer hover:border-[rgba(226,226,224,0.22)] bg-[#16161a]/70 transition-colors select-none">
+            <input
+              type="checkbox"
+              checked={$pipelineStore.config.enable_virality_rerank ?? true}
+              on:change={handleViralityRerankChange}
+              disabled={$pipelineStore.status === 'running'}
+              class="w-4 h-4 mt-0.5 rounded-[2px] bg-[#0c0c0e] border-[rgba(226,226,224,0.3)] text-[#5865f2] focus:ring-0 focus:ring-offset-0 cursor-pointer accent-[#5865f2] shrink-0"
+            />
+            <div>
+              <div class="label-mono text-[#e2e2e4] normal-case tracking-normal text-xs font-medium">Усиленный отбор виральности и удержания</div>
+              <div class="text-[11px] text-[rgba(226,226,224,0.5)] mt-0.5 font-sans leading-snug">
+                Оценивает хук первых секунд, темп, дугу эмоций, развязку и отсеивает повторяющиеся тезисы (по практикам boCut)
+              </div>
+            </div>
+          </label>
         </div>
       {/if}
     </div>
@@ -1399,4 +1471,6 @@
 </div>
 
 <BumperModal show={showBumperModal} on:close={() => (showBumperModal = false)} />
+<ClipStyleModal show={showClipStyleModal} on:close={() => (showClipStyleModal = false)} />
+
 

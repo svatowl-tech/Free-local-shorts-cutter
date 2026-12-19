@@ -8,12 +8,301 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AppResult, AppError};
 use tokio::sync::broadcast::Receiver;
 
+/// Структурированная визуальная оценка ключевого кадра от локальной Vision-модели
+/// (сырые признаки независимы от темы/пресета ИИ, чтобы кэш позволял мгновенное перевзвешивание)
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct VisionAssessment {
+    /// Интенсивность экшена, боя, погони или взрыва (0..=10)
+    pub action: u8,
+    /// Накал эмоции, шока, смеха или драмы (0..=10)
+    pub emotion: u8,
+    /// Визуальная зацепка / хук кадра (0..=10)
+    pub hook: u8,
+    /// Диалог, крупный план или спор
+    pub is_dialogue: bool,
+    /// Технический кадр (титры, заставка, пауза, чёрный/статичный экран)
+    pub is_technical: bool,
+    /// Скрин интерфейса, график или реклама
+    pub is_ui_or_ad: bool,
+    /// Короткая фактическая подпись кадра (1 предложение)
+    #[serde(default)]
+    pub summary: String,
+    /// Режим разбора ответа модели: "kv" | "json" | "fallback"
+    #[serde(default)]
+    pub parse_mode: String,
+}
+
+/// Профиль весов визуальных признаков под выбранную тему / пресет ИИ
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisionWeightProfile {
+    AnimeAction,
+    HumorDrama,
+    DialogueDebate,
+    MoneyCases,
+    Universal,
+}
+
+impl VisionWeightProfile {
+    pub fn label(self) -> &'static str {
+        match self {
+            VisionWeightProfile::AnimeAction => "Аниме / Экшен",
+            VisionWeightProfile::HumorDrama => "Юмор / Драма",
+            VisionWeightProfile::DialogueDebate => "Спор / Подкаст",
+            VisionWeightProfile::MoneyCases => "Деньги / Кейсы",
+            VisionWeightProfile::Universal => "Универсальный",
+        }
+    }
+}
+
+/// Результат взвешивания сырой карточки VisionAssessment под конкретную тему/пресет ИИ
+#[derive(Clone, Debug)]
+pub struct VisionWeightResult {
+    pub profile: VisionWeightProfile,
+    pub profile_label: &'static str,
+    /// Итоговая поправка рейтинга клипа/сцены
+    pub total_delta: f64,
+    /// Поправка компоненты визуального хука в ранжировщике виральности
+    pub hook_delta: f64,
+    /// Поправка эмоциональной компоненты в ранжировщике виральности
+    pub emotion_delta: f64,
+    /// Поправка/штраф за технический кадр или нерелевантный UI/рекламу
+    pub penalty_delta: f64,
+    /// Короткое пояснение для подробных логов
+    pub note: Option<&'static str>,
+}
+
+/// Определяет профиль весов визуального анализа по тексту активного пресета или пользовательского промпта ИИ
+pub fn detect_vision_weight_profile(ai_prompt: Option<&str>) -> VisionWeightProfile {
+    let raw = ai_prompt.unwrap_or("").trim().to_lowercase().replace('ё', "е");
+    if raw.is_empty() {
+        return VisionWeightProfile::Universal;
+    }
+
+    let has_any = |keys: &[&str]| keys.iter().any(|k| raw.contains(k));
+
+    // Деньги / цифры / кейсы / бизнес проверяем рано, чтобы графики не штрафовались как реклама
+    if has_any(&[
+        "деньг", "доход", "прибыл", "выручк", "заработ", "крипт", "инвест", "бирж",
+        "график", "кейс", "цифр", "бизнес", "маркетинг", "финанс", "метрик", "аналитик",
+        "экономик", "продаж", "стартап", "money", "business", "finance", "chart", "metric",
+        "case", "revenue", "profit",
+    ]) {
+        return VisionWeightProfile::MoneyCases;
+    }
+
+    let is_action = has_any(&[
+        "экшен", "экшн", "бой", "битв", "драк", "сражен", "погон", "взрыв", "боев",
+        "файтинг", "сакуга", "action", "fight", "battle", "chase", "explosion", "sakuga",
+        "shonen", "сенен",
+    ]);
+    let is_anime = has_any(&["аниме", "анимаци", "anime", "manga", "манг", "тайтл"]);
+    let is_humor_drama = has_any(&[
+        "юмор", "смешн", "смех", "шутк", "комеди", "прикол", "драм", "шок", "эмоци",
+        "сенсац", "слез", "реакци", "трогательн", "humor", "funny", "comedy", "drama",
+        "shock", "emotion", "meme", "мем",
+    ]);
+    let is_dialogue = has_any(&[
+        "спор", "дебат", "подкаст", "интервью", "разговор", "обсужд", "мнен", "конфликт",
+        "разбор", "лекци", "диалог", "цитат", "podcast", "interview", "debate", "talk",
+    ]);
+
+    if is_action || (is_anime && !is_humor_drama && !is_dialogue) {
+        VisionWeightProfile::AnimeAction
+    } else if is_humor_drama {
+        VisionWeightProfile::HumorDrama
+    } else if is_dialogue {
+        VisionWeightProfile::DialogueDebate
+    } else {
+        VisionWeightProfile::Universal
+    }
+}
+
+/// Прозрачно рассчитывает поправку рейтинга по сырым оценкам VisionAssessment и активному профилю темы
+pub fn evaluate_vision_assessment(
+    v: &VisionAssessment,
+    profile: VisionWeightProfile,
+) -> VisionWeightResult {
+    // Центрируем оценки 0..10 вокруг нейтрального уровня 4.0:
+    // спокойные сцены (2–4) дают небольшой минус/ноль, яркие (7–10) — ощутимый плюс.
+    let a_n = (((v.action.min(10) as f64) - 4.0) / 6.0).clamp(-0.65, 1.0);
+    let e_n = (((v.emotion.min(10) as f64) - 4.0) / 6.0).clamp(-0.65, 1.0);
+    let h_n = (((v.hook.min(10) as f64) - 4.0) / 6.0).clamp(-0.65, 1.0);
+
+    let (hook_delta, emotion_delta, dialogue_bonus, tech_penalty, ui_penalty, mut note) =
+        match profile {
+            VisionWeightProfile::AnimeAction => (
+                (a_n * 0.14 + h_n * 0.10).clamp(-0.10, 0.22),
+                (e_n * 0.08).clamp(-0.05, 0.09),
+                if v.is_dialogue { 0.0 } else { 0.01 },
+                if v.is_technical { -0.32 } else { 0.0 },
+                if v.is_ui_or_ad { -0.22 } else { 0.0 },
+                None,
+            ),
+            VisionWeightProfile::HumorDrama => (
+                (h_n * 0.09 + a_n * 0.04).clamp(-0.08, 0.14),
+                (e_n * 0.16).clamp(-0.08, 0.18),
+                if v.is_dialogue { 0.05 } else { 0.0 },
+                if v.is_technical { -0.30 } else { 0.0 },
+                if v.is_ui_or_ad { -0.18 } else { 0.0 },
+                None,
+            ),
+            VisionWeightProfile::DialogueDebate => (
+                (h_n * 0.08 + a_n * 0.02).clamp(-0.06, 0.11),
+                (e_n * 0.13).clamp(-0.06, 0.14),
+                if v.is_dialogue { 0.09 } else { -0.02 },
+                if v.is_technical { -0.30 } else { 0.0 },
+                if v.is_ui_or_ad { -0.08 } else { 0.0 },
+                None,
+            ),
+            VisionWeightProfile::MoneyCases => {
+                // В бизнес/кейс-видео графики и интерфейсы не штрафуются как реклама
+                let (ui_adj, ui_note) = if v.is_ui_or_ad {
+                    if v.hook >= 5 {
+                        (0.04, Some("график не оштрафован"))
+                    } else {
+                        (0.0, Some("UI/график допущен"))
+                    }
+                } else {
+                    (0.0, None)
+                };
+                (
+                    (h_n * 0.11 + a_n * 0.03).clamp(-0.06, 0.15),
+                    (e_n * 0.08).clamp(-0.05, 0.10),
+                    if v.is_dialogue { 0.04 } else { 0.0 },
+                    if v.is_technical { -0.30 } else { 0.0 },
+                    ui_adj,
+                    ui_note,
+                )
+            }
+            VisionWeightProfile::Universal => (
+                (h_n * 0.09 + a_n * 0.07).clamp(-0.08, 0.16),
+                (e_n * 0.10).clamp(-0.06, 0.12),
+                if v.is_dialogue { 0.03 } else { 0.0 },
+                if v.is_technical { -0.28 } else { 0.0 },
+                if v.is_ui_or_ad { -0.16 } else { 0.0 },
+                None,
+            ),
+        };
+
+    if v.is_technical {
+        note = Some("штраф за титры/паузу");
+    } else if v.is_ui_or_ad && ui_penalty < -0.05 {
+        note = Some("штраф за UI/рекламу");
+    }
+
+    let penalty_delta = tech_penalty + ui_penalty;
+    let total_delta = (hook_delta + emotion_delta + dialogue_bonus + penalty_delta).clamp(-0.36, 0.25);
+
+    VisionWeightResult {
+        profile,
+        profile_label: profile.label(),
+        total_delta,
+        hook_delta,
+        emotion_delta,
+        penalty_delta,
+        note,
+    }
+}
+
+/// Форматирует наглядную строку подробного лога со всеми 6 признаками и сдвигом рейтинга
+pub fn format_vision_assessment_log(
+    v: &VisionAssessment,
+    weight: &VisionWeightResult,
+    old_score: f64,
+    new_score: f64,
+) -> String {
+    let yn = |b: bool| if b { "да" } else { "нет" };
+    let delta = new_score - old_score;
+    let note_prefix = match weight.note {
+        Some(n) => format!("{} ", n),
+        None => "рейтинг ".to_string(),
+    };
+    let mode_suffix = if v.parse_mode == "fallback" {
+        " [резервный разбор]"
+    } else {
+        ""
+    };
+    format!(
+        "Vision [ЭКШЕН {}/10 | ЭМОЦИЯ {}/10 | ХУК {}/10 | ДИАЛОГ: {} | ТЕХ: {} | UI/РЕКЛАМА: {}] — профиль «{}» → {}{:.2} -> {:.2} ({:+.2}){}",
+        v.action,
+        v.emotion,
+        v.hook,
+        yn(v.is_dialogue),
+        yn(v.is_technical),
+        yn(v.is_ui_or_ad),
+        weight.profile_label,
+        note_prefix,
+        old_score,
+        new_score,
+        delta,
+        mode_suffix
+    )
+}
+
+/// Формирует машинночитаемые теги сцены для поля `SceneCandidate::actions`
+pub fn build_vision_action_tags(v: &VisionAssessment) -> Vec<String> {
+    let mut tags = vec!["vision_verified".to_string()];
+    if v.action >= 7 {
+        tags.push("action_high".to_string());
+    } else if v.action >= 4 {
+        tags.push("action_mid".to_string());
+    }
+    if v.emotion >= 7 {
+        tags.push("emotion_peak".to_string());
+    } else if v.emotion >= 4 {
+        tags.push("emotion_mid".to_string());
+    }
+    if v.hook >= 7 {
+        tags.push("visual_hook".to_string());
+    }
+    if v.is_dialogue {
+        tags.push("dialogue_closeup".to_string());
+    }
+    if v.is_technical {
+        tags.push("tech_frame".to_string());
+    }
+    if v.is_ui_or_ad {
+        tags.push("ui_or_ad".to_string());
+    }
+    tags
+}
+
+/// Превращает структурированную визуальную оценку в понятные русские теги для SMM-названий, описаний и хештегов
+pub fn vision_assessment_to_ru_tags(v: &VisionAssessment) -> Vec<&'static str> {
+    let mut tags = Vec::new();
+    if v.action >= 8 {
+        tags.push("взрывной экшен и динамичный бой");
+    } else if v.action >= 6 {
+        tags.push("динамичная экшен-сцена");
+    }
+    if v.emotion >= 8 {
+        tags.push("яркий эмоциональный пик и шок");
+    } else if v.emotion >= 6 {
+        tags.push("выразительные эмоции крупным планом");
+    }
+    if v.hook >= 8 {
+        tags.push("цепляющий визуальный кадр-зацепка");
+    }
+    if v.is_dialogue {
+        tags.push("крупный план диалога");
+    }
+    if v.is_ui_or_ad {
+        tags.push("разбор интерфейса и графиков");
+    }
+    if v.is_technical {
+        tags.push("заставка или титры");
+    }
+    tags
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SceneCandidate {
     pub timestamp_sec: f64,
     pub description: String,
     pub intensity: f64,
     pub actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_assessment: Option<VisionAssessment>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -43,13 +332,28 @@ pub async fn analyze_video(
     video_path: PathBuf,
     model_path: Option<PathBuf>,
     app_handle: AppHandle,
+    cancel_rx: Receiver<()>,
+) -> AppResult<Vec<SceneCandidate>> {
+    analyze_video_with_prompt(video_path, model_path, None, app_handle, cancel_rx).await
+}
+
+pub async fn analyze_video_with_prompt(
+    video_path: PathBuf,
+    model_path: Option<PathBuf>,
+    ai_prompt: Option<&str>,
+    app_handle: AppHandle,
     mut cancel_rx: Receiver<()>,
 ) -> AppResult<Vec<SceneCandidate>> {
+    let active_profile = detect_vision_weight_profile(ai_prompt);
     crate::logger::emit_log(
         &app_handle,
         "Analyzer",
         "info",
-        &format!("Запуск анализа видео-сцен: '{}'", video_path.display()),
+        &format!(
+            "Запуск анализа видео-сцен: '{}' (профиль визуальных весов: «{}»)",
+            video_path.display(),
+            active_profile.label()
+        ),
     );
 
     // 1. Сначала выполняем полноразмерный двухфакторный поиск сцен-хайлайтов по всей длине видео (00:00 .. конец серии)
@@ -128,8 +432,8 @@ pub async fn analyze_video(
         "llama-cli"
     };
 
-    // Нативный лаконичный VQA-промпт для Moondream 2 и LLaVA (нейтральное описание визуального содержимого кадра)
-    let vqa_prompt = "\n\nQuestion: Describe this image briefly.\n\nAnswer:";
+    // Компактная плоская рубрика «КЛЮЧ: значение» — надёжнее JSON на компактных локальных VLM (Moondream 2 / LLaVA Phi-3 Mini)
+    let vqa_prompt = "\n\nQuestion: Rate this video frame strictly in this exact format:\nACTION: 0-10 (fight, chase, explosion, fast motion)\nEMOTION: 0-10 (shock, laugh, anger, crying, drama)\nHOOK: 0-10 (striking visual hook or climax)\nDIALOGUE: yes or no (close-up talk, debate, faces)\nTECH: yes or no (credits, title card, pause, black screen)\nUI_AD: yes or no (app screen, chart, banner, ad)\nDESC: one short sentence.\n\nAnswer:";
     let total_vision = top_indices.len() as u32;
     let mut enriched_count = 0usize;
 
@@ -186,28 +490,43 @@ pub async fn analyze_video(
             },
         );
 
+        let rt_settings = crate::runtime_settings::load_runtime_settings(&app_handle);
+        let (eff_gpu, vision_ngl) = crate::runtime_settings::effective_gpu_config(&rt_settings, true);
+        let vision_threads = crate::runtime_settings::effective_cpu_threads(&rt_settings).to_string();
+        let vision_ctx = crate::runtime_settings::effective_context_size(&rt_settings, 2048);
+
         let llama_cmd = match shell.sidecar(sidecar_name) {
-            Ok(cmd) => cmd
-                .env("PATH", crate::logger::build_sidecar_env_path(&app_handle))
-                .args([
-                    "-m",
-                    &resolved_model.to_string_lossy(),
-                    "--mmproj",
-                    &resolved_mmproj.to_string_lossy(),
-                    "--image",
-                    &frame_path.to_string_lossy(),
-                    "-e",
-                    "-p",
-                    vqa_prompt,
-                    "-ngl",
-                    "99",
-                    "--temp",
-                    "0.1",
-                    "-c",
-                    "2048",
-                    "-n",
-                    "64",
-                ]),
+            Ok(cmd) => {
+                let mut builder = cmd.env("PATH", crate::logger::build_sidecar_env_path(&app_handle));
+                for (k, v) in crate::runtime_settings::backend_env_overrides(&rt_settings, eff_gpu) {
+                    builder = builder.env(k, v);
+                }
+                let mut args = vec![
+                    "-m".to_string(),
+                    resolved_model.to_string_lossy().to_string(),
+                    "--mmproj".to_string(),
+                    resolved_mmproj.to_string_lossy().to_string(),
+                    "--image".to_string(),
+                    frame_path.to_string_lossy().to_string(),
+                    "-e".to_string(),
+                    "-p".to_string(),
+                    vqa_prompt.to_string(),
+                    "-ngl".to_string(),
+                    vision_ngl,
+                    "-t".to_string(),
+                    vision_threads,
+                    "--temp".to_string(),
+                    "0.1".to_string(),
+                    "-c".to_string(),
+                    vision_ctx,
+                    "-n".to_string(),
+                    "110".to_string(),
+                ];
+                if let Ok(extra) = crate::runtime_settings::parse_safe_extra_llama_args(&rt_settings.extra_llama_args) {
+                    args.extend(extra);
+                }
+                builder.args(args)
+            }
             Err(_) => break,
         };
 
@@ -253,24 +572,41 @@ pub async fn analyze_video(
             };
 
             if let Some(out) = output_raw {
-                if let Some((desc, vis_bonus)) = parse_vision_description_and_bonus(&out) {
+                if let Some(assessment) = parse_vision_assessment(&out) {
                     enriched_count += 1;
+                    let weight = evaluate_vision_assessment(&assessment, active_profile);
                     let old_int = base_scenes[scene_idx].intensity;
-                    let new_int = (old_int + vis_bonus).clamp(0.45, 0.95);
+                    let new_int = (old_int + weight.total_delta).clamp(0.15, 0.98);
                     base_scenes[scene_idx].intensity = new_int;
-                    base_scenes[scene_idx].description = format!(
-                        "{} | Vision: {}",
-                        base_scenes[scene_idx].description, desc
-                    );
-                    base_scenes[scene_idx].actions.push("vision_verified".to_string());
+
+                    let desc_piece = if !assessment.summary.trim().is_empty() {
+                        assessment.summary.trim().to_string()
+                    } else {
+                        vision_assessment_to_ru_tags(&assessment).join(", ")
+                    };
+                    if !desc_piece.is_empty() {
+                        base_scenes[scene_idx].description = format!(
+                            "{} | Vision: {}",
+                            base_scenes[scene_idx].description, desc_piece
+                        );
+                    }
+
+                    for tag in build_vision_action_tags(&assessment) {
+                        if !base_scenes[scene_idx].actions.contains(&tag) {
+                            base_scenes[scene_idx].actions.push(tag);
+                        }
+                    }
+
+                    let log_line = format_vision_assessment_log(&assessment, &weight, old_int, new_int);
+                    base_scenes[scene_idx].vision_assessment = Some(assessment);
 
                     crate::logger::emit_log(
                         &app_handle,
                         "Analyzer",
                         "info",
                         &format!(
-                            "✓ Vision AI [кадр {}/{} @ {:.1}с]: «{}» (рейтинг сцены: {:.2} -> {:.2})",
-                            current_frame, total_vision, scene_ts, desc, old_int, new_int
+                            "✓ [кадр {}/{} @ {:.1}с] {}",
+                            current_frame, total_vision, scene_ts, log_line
                         ),
                     );
                 } else {
@@ -315,24 +651,381 @@ pub async fn analyze_video(
     Ok(base_scenes)
 }
 
-/// Извлекает осмысленное визуальное описание кадра из ответа `llama-vision` (Moondream 2 / LLaVA)
-/// и рассчитывает строгий дифференцированный бонус визуальной динамики (`-0.04 .. +0.07`)
-fn parse_vision_description_and_bonus(raw_out: &str) -> Option<(String, f64)> {
+/// Парсит числовой рейтинг `0..=10` из фрагмента вида `"8"`, `"8/10"`, `"8.5 out of 10"`
+fn parse_score_0_10(raw: &str) -> Option<u8> {
+    let cleaned = raw.trim().replace(',', ".");
+    let mut num_buf = String::new();
+    let mut started = false;
+    for ch in cleaned.chars() {
+        if ch.is_ascii_digit() || (ch == '.' && started) {
+            num_buf.push(ch);
+            started = true;
+        } else if started {
+            break;
+        }
+    }
+    if num_buf.is_empty() {
+        return None;
+    }
+    let val: f64 = num_buf.parse().ok()?;
+    Some(val.round().clamp(0.0, 10.0) as u8)
+}
+
+/// Парсит бинарный флаг из английских и русских вариантов (`yes/no`, `да/нет`, `true/false`, `1/0`)
+fn parse_bool_flag(raw: &str) -> Option<bool> {
+    let lower = raw
+        .trim()
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase()
+        .replace('ё', "е");
+    let first_word = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .find(|w| !w.is_empty())
+        .unwrap_or("");
+    match first_word {
+        "yes" | "y" | "true" | "1" | "да" => Some(true),
+        "no" | "n" | "false" | "0" | "нет" => Some(false),
+        _ => None,
+    }
+}
+
+/// Уровень 1 парсера: плоский формат `ACTION: 8`, `EMOTION: 6`, `HOOK: 7`, `DIALOGUE: no`, `TECH: no`, `UI_AD: no`, `DESC: ...`
+fn parse_vision_kv(raw_out: &str) -> Option<VisionAssessment> {
+    let mut text = raw_out.trim().to_string();
+    if let Some(ans_pos) = text.rfind("Answer:") {
+        text = text[ans_pos + 7..].trim().to_string();
+    }
+    // Если модель выдала поля в одну строку через `|` или `;`, разбиваем на строки
+    let normalized = text.replace(['|', ';'], "\n");
+
+    let mut action: Option<u8> = None;
+    let mut emotion: Option<u8> = None;
+    let mut hook: Option<u8> = None;
+    let mut is_dialogue: Option<bool> = None;
+    let mut is_technical: Option<bool> = None;
+    let mut is_ui_or_ad: Option<bool> = None;
+    let mut summary = String::new();
+    let mut matched_fields = 0usize;
+
+    for line in normalized.lines() {
+        let trimmed = line.trim().trim_start_matches(['-', '*', '•', ' ']);
+        let Some((k_raw, v_raw)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = k_raw
+            .trim()
+            .to_uppercase()
+            .replace([' ', '-', '_'], "");
+        let val = v_raw.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "ACTION" | "FIGHT" | "ЭКШЕН" | "ЭКШН" => {
+                if let Some(s) = parse_score_0_10(val) {
+                    action = Some(s);
+                    matched_fields += 1;
+                }
+            }
+            "EMOTION" | "EMO" | "ЭМОЦИЯ" | "ЭМОЦИИ" => {
+                if let Some(s) = parse_score_0_10(val) {
+                    emotion = Some(s);
+                    matched_fields += 1;
+                }
+            }
+            "HOOK" | "IMPACT" | "ХУК" => {
+                if let Some(s) = parse_score_0_10(val) {
+                    hook = Some(s);
+                    matched_fields += 1;
+                }
+            }
+            "DIALOGUE" | "DIALOG" | "TALK" | "ДИАЛОГ" => {
+                if let Some(b) = parse_bool_flag(val) {
+                    is_dialogue = Some(b);
+                    matched_fields += 1;
+                }
+            }
+            "TECH" | "TECHNICAL" | "CREDITS" | "ТЕХ" => {
+                if let Some(b) = parse_bool_flag(val) {
+                    is_technical = Some(b);
+                    matched_fields += 1;
+                }
+            }
+            "UIAD" | "UI" | "AD" | "ADS" | "CHART" | "UIРЕКЛАМА" | "РЕКЛАМА" => {
+                if let Some(b) = parse_bool_flag(val) {
+                    is_ui_or_ad = Some(b);
+                    matched_fields += 1;
+                }
+            }
+            "DESC" | "DESCRIPTION" | "SUMMARY" | "ОПИСАНИЕ" => {
+                let clean_desc = format_clean_vision_summary(val.trim_matches(['"', '\'', '`', ' ']), 112);
+                if clean_desc.len() >= 8 {
+                    summary = clean_desc;
+                    matched_fields += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Требуем хотя бы 2 распознанных поля рубрики, чтобы случайный текст с двоеточием не дал ложного срабатывания
+    if matched_fields < 2 {
+        return None;
+    }
+
+    // Если часть полей модель не дописала — аккуратно дополняем их из текстового описания (если есть)
+    let fallback_from_desc = if !summary.is_empty() {
+        Some(derive_assessment_from_text(&summary))
+    } else {
+        None
+    };
+
+    let act_val = action
+        .or_else(|| fallback_from_desc.as_ref().map(|f| f.action))
+        .unwrap_or(4);
+    let emo_val = emotion
+        .or_else(|| fallback_from_desc.as_ref().map(|f| f.emotion))
+        .unwrap_or(4);
+    let hook_val = hook
+        .or_else(|| fallback_from_desc.as_ref().map(|f| f.hook))
+        .unwrap_or(((act_val as u16 + emo_val as u16) / 2) as u8);
+
+    Some(VisionAssessment {
+        action: act_val.min(10),
+        emotion: emo_val.min(10),
+        hook: hook_val.min(10),
+        is_dialogue: is_dialogue
+            .or_else(|| fallback_from_desc.as_ref().map(|f| f.is_dialogue))
+            .unwrap_or(false),
+        is_technical: is_technical
+            .or_else(|| fallback_from_desc.as_ref().map(|f| f.is_technical))
+            .unwrap_or(false),
+        is_ui_or_ad: is_ui_or_ad
+            .or_else(|| fallback_from_desc.as_ref().map(|f| f.is_ui_or_ad))
+            .unwrap_or(false),
+        summary,
+        parse_mode: "kv".to_string(),
+    })
+}
+
+/// Уровень 2 парсера: JSON-объект (поддерживает и новую схему оценок, и устаревший `LlamaOutput`)
+fn parse_vision_json(raw_out: &str) -> Option<VisionAssessment> {
+    let trimmed = raw_out.trim();
+    let json_start = trimmed.find('{')?;
+    let json_end = trimmed.rfind('}')?;
+    if json_start >= json_end {
+        return None;
+    }
+    let slice = &trimmed[json_start..=json_end];
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(slice) {
+        let obj = val.as_object()?;
+        let get_u8 = |keys: &[&str]| -> Option<u8> {
+            for k in keys {
+                if let Some(v) = obj.get(*k) {
+                    if let Some(n) = v.as_f64() {
+                        return Some(n.round().clamp(0.0, 10.0) as u8);
+                    }
+                    if let Some(s) = v.as_str() {
+                        if let Some(n) = parse_score_0_10(s) {
+                            return Some(n);
+                        }
+                    }
+                }
+            }
+            None
+        };
+        let get_bool = |keys: &[&str]| -> Option<bool> {
+            for k in keys {
+                if let Some(v) = obj.get(*k) {
+                    if let Some(b) = v.as_bool() {
+                        return Some(b);
+                    }
+                    if let Some(s) = v.as_str() {
+                        if let Some(b) = parse_bool_flag(s) {
+                            return Some(b);
+                        }
+                    }
+                    if let Some(n) = v.as_i64() {
+                        return Some(n != 0);
+                    }
+                }
+            }
+            None
+        };
+        let summary = ["desc", "description", "summary"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+            .map(|s| format_clean_vision_summary(s.trim(), 112))
+            .unwrap_or_default();
+
+        let action = get_u8(&["action", "action_score"]);
+        let emotion = get_u8(&["emotion", "emotion_score"]);
+        let hook = get_u8(&["hook", "hook_score"]);
+        let is_dialogue = get_bool(&["dialogue", "is_dialogue"]);
+        let is_technical = get_bool(&["tech", "technical", "is_technical"]);
+        let is_ui_or_ad = get_bool(&["ui_ad", "ui", "ad", "is_ui_or_ad"]);
+
+        if action.is_some() || emotion.is_some() || hook.is_some() || is_technical.is_some() || is_ui_or_ad.is_some() {
+            let derived = if !summary.is_empty() {
+                Some(derive_assessment_from_text(&summary))
+            } else {
+                None
+            };
+            let act_v = action.or_else(|| derived.as_ref().map(|d| d.action)).unwrap_or(4);
+            let emo_v = emotion.or_else(|| derived.as_ref().map(|d| d.emotion)).unwrap_or(4);
+            let hook_v = hook
+                .or_else(|| derived.as_ref().map(|d| d.hook))
+                .unwrap_or(((act_v as u16 + emo_v as u16) / 2) as u8);
+            return Some(VisionAssessment {
+                action: act_v,
+                emotion: emo_v,
+                hook: hook_v,
+                is_dialogue: is_dialogue.or_else(|| derived.as_ref().map(|d| d.is_dialogue)).unwrap_or(false),
+                is_technical: is_technical.or_else(|| derived.as_ref().map(|d| d.is_technical)).unwrap_or(false),
+                is_ui_or_ad: is_ui_or_ad.or_else(|| derived.as_ref().map(|d| d.is_ui_or_ad)).unwrap_or(false),
+                summary,
+                parse_mode: "json".to_string(),
+            });
+        }
+    }
+
+    // Совместимость со старым JSON-форматом { description, intensity, actions }
+    if let Ok(parsed) = serde_json::from_str::<LlamaOutput>(slice) {
+        if !parsed.description.trim().is_empty() {
+            let mut derived = derive_assessment_from_text(&parsed.description);
+            if parsed.intensity > 0.0 {
+                let scaled = (parsed.intensity * 10.0).round().clamp(0.0, 10.0) as u8;
+                derived.hook = scaled.max(derived.hook);
+            }
+            derived.summary = format_clean_vision_summary(parsed.description.trim(), 112);
+            derived.parse_mode = "json".to_string();
+            return Some(derived);
+        }
+    }
+    None
+}
+
+/// Детерминированно извлекает гибридную оценку `0..=10` + `Да/Нет` из текстового описания кадра (для резервного режима)
+fn derive_assessment_from_text(clean: &str) -> VisionAssessment {
+    let lower = clean.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    let count_hits = |terms: &[&str]| -> usize {
+        terms.iter().filter(|&&t| words.contains(&t)).count()
+    };
+
+    let action_high = [
+        "fight", "fighting", "battle", "attack", "explosion", "exploding", "fire", "flame",
+        "blood", "monster", "kaiju", "laser", "lightning", "chase", "chasing", "crash", "leaps",
+    ];
+    let action_mid = [
+        "weapon", "sword", "blade", "gun", "pistol", "rifle", "knife", "running", "runs",
+        "jumping", "flying", "smoke", "marching", "aircraft", "plane", "motorcycle", "robot", "cyber",
+    ];
+    let emotion_high = [
+        "scream", "screaming", "angry", "furious", "shock", "shocked", "crying", "cry",
+        "tears", "terrified", "horror", "laughing", "laugh", "skull", "intense", "dramatic",
+    ];
+    let emotion_mid = [
+        "smiling", "smiles", "smile", "smirk", "surprised", "sad", "happy", "eyes", "glowing", "face",
+    ];
+    let dialogue_terms = [
+        "talking", "speaks", "speaking", "conversation", "interview", "podcast", "microphone",
+        "arguing", "debate", "closeup", "portrait", "sitting", "sits", "desk", "table",
+    ];
+    let ui_terms = [
+        "screenshot", "chart", "graph", "spreadsheet", "dashboard", "website", "webpage",
+        "interface", "browser", "banner", "advertisement", "logo", "slide", "presentation",
+        "menu", "app", "monitor", "software",
+    ];
+
+    let is_technical = lower.contains("opening song")
+        || lower.contains("ending song")
+        || lower.contains("opening credits")
+        || lower.contains("end credits")
+        || lower.contains("title screen")
+        || lower.contains("title card")
+        || lower.contains("black screen")
+        || lower.contains("blank screen")
+        || lower.contains("loading screen")
+        || lower.contains("pause screen");
+
+    let is_ui_or_ad = count_hits(&ui_terms) >= 1
+        || lower.contains("user interface")
+        || lower.contains("bar chart")
+        || lower.contains("line graph")
+        || lower.contains("subscribe button")
+        || lower.contains("qr code");
+
+    let is_dialogue = !is_technical && (count_hits(&dialogue_terms) >= 1 || lower.contains("close-up") || lower.contains("close up"));
+
+    let act_h = count_hits(&action_high);
+    let act_m = count_hits(&action_mid);
+    let emo_h = count_hits(&emotion_high);
+    let emo_m = count_hits(&emotion_mid);
+
+    let action = if is_technical {
+        0
+    } else {
+        (2 + act_h * 3 + act_m * 2).min(10) as u8
+    };
+    let emotion = if is_technical {
+        1
+    } else {
+        (2 + emo_h * 3 + emo_m).min(10) as u8
+    };
+    let hook = if is_technical {
+        1
+    } else {
+        let base = action.max(emotion);
+        let boost = if lower.contains("glowing") || lower.contains("neon") || lower.contains("explosion") || is_ui_or_ad {
+            1
+        } else {
+            0
+        };
+        (base + boost).min(10)
+    };
+
+    VisionAssessment {
+        action,
+        emotion,
+        hook,
+        is_dialogue,
+        is_technical,
+        is_ui_or_ad,
+        summary: format_clean_vision_summary(clean, 112),
+        parse_mode: "fallback".to_string(),
+    }
+}
+
+/// Трёхуровневый отказоустойчивый парсер ответа `llama-vision` (Moondream 2 / LLaVA Phi-3 Mini):
+/// 1) плоская рубрика `KEY: value`, 2) JSON-объект, 3) резервный разбор очищенного описания.
+pub fn parse_vision_assessment(raw_out: &str) -> Option<VisionAssessment> {
     let trimmed = raw_out.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    // 1. Если модель вернула JSON
-    if let (Some(json_start), Some(json_end)) = (trimmed.find('{'), trimmed.rfind('}')) {
-        if json_start < json_end {
-            if let Ok(parsed) = serde_json::from_str::<LlamaOutput>(&trimmed[json_start..=json_end]) {
-                if !parsed.description.trim().is_empty() {
-                    let bonus = ((parsed.intensity - 0.70) * 0.2).clamp(-0.04, 0.07);
-                    return Some((parsed.description.trim().to_string(), bonus));
-                }
-            }
-        }
+    if let Some(kv) = parse_vision_kv(trimmed) {
+        return Some(kv);
+    }
+
+    if let Some(json_res) = parse_vision_json(trimmed) {
+        return Some(json_res);
+    }
+
+    parse_vision_description_fallback(trimmed)
+}
+
+/// Уровень 3 парсера: очищает свободное описание кадра VQA-модели от галлюцинаций и отказов
+/// и выводит структурированную оценку `VisionAssessment` по визуальному словарю.
+fn parse_vision_description_fallback(raw_out: &str) -> Option<VisionAssessment> {
+    let trimmed = raw_out.trim();
+    if trimmed.is_empty() {
+        return None;
     }
 
     // 2. Очищаем текстовый ответ VQA-модели от эха промпта и вводных шаблонов
@@ -576,76 +1269,20 @@ fn parse_vision_description_and_bonus(raw_out: &str) -> Option<(String, f64)> {
         "leaps", "jumping", "flying", "fighting", "anime", "cartoon", "animated",
         "illustration", "creature", "creatures", "orb", "glowing", "glow", "landscape",
         "circle", "circles", "figure", "figures", "bird", "water",
+        "chart", "graph", "screenshot", "dashboard", "spreadsheet", "website", "interface",
+        "browser", "banner", "advertisement", "logo", "slide", "presentation", "credits",
+        "title", "blank", "software", "menu", "app", "microphone", "podcast", "interview",
     ];
     if !all_words.iter().any(|w| valid_visual_vocab.contains(w)) {
         return None;
     }
 
-    let lower_clean = clean.to_lowercase();
-    let is_op_ed_or_credits = lower_clean.contains("opening song")
-        || lower_clean.contains("ending song")
-        || lower_clean.contains("opening credits")
-        || lower_clean.contains("end credits")
-        || lower_clean.contains("title screen");
-
-    // Строго дифференцированная оценка визуального накала кадра:
-    // только настоящий экшен/взрывы/крик дают ощутимый прирост, а спокойные кабинетные/разговорные кадры получают 0 или легкое снижение
-    let extreme_action_terms = [
-        "fight", "fighting", "battle", "attack", "explosion", "fire", "blood", "monster",
-        "kaiju", "skull", "scream", "screaming", "angry", "shock", "shocked", "intense",
-        "dramatic", "laser", "lightning", "leaps", "cyber", "robot",
-    ];
-    let moderate_action_terms = [
-        "weapon", "sword", "gun", "pistol", "rifle", "glow", "glowing", "neon", "energy",
-        "running", "runs", "jumping", "flying", "smoke", "marching", "aircraft", "plane",
-        "reaching", "kneels", "kneeling",
-    ];
-    let calm_static_terms = [
-        "sitting", "sits", "table", "desk", "chair", "map", "room", "office", "smiling",
-        "smiles", "tea", "cup", "reading", "paper", "book",
-    ];
-
-    let extreme_hits = extreme_action_terms
-        .iter()
-        .filter(|&&w| all_words.contains(&w))
-        .count();
-    let mod_hits = moderate_action_terms
-        .iter()
-        .filter(|&&w| all_words.contains(&w))
-        .count();
-    let calm_hits = calm_static_terms
-        .iter()
-        .filter(|&&w| all_words.contains(&w))
-        .count();
-
-    let mut bonus: f64 = 0.0;
-    if is_op_ed_or_credits {
-        bonus = -0.25;
-    } else {
-        if extreme_hits >= 2 {
-            bonus += 0.07;
-        } else if extreme_hits == 1 {
-            bonus += 0.04;
-        }
-        if mod_hits >= 2 {
-            bonus += 0.03;
-        } else if mod_hits == 1 {
-            bonus += 0.015;
-        }
-        if extreme_hits == 0 && mod_hits == 0 && calm_hits >= 1 {
-            bonus -= 0.03;
-        }
-    }
-
-    // Аккуратное усечение описания без обрыва слов посередине ("in the backgr", "Two other me", "as if in a s"):
-    // 1) Если первое предложение заканчивается точкой в диапазоне 28..=115 символов — берем ровно первое законченное предложение.
-    // 2) Иначе обрезаем по последнему пробелу до 110 символов и убираем висячие предлоги/артикли на конце.
     let short_desc = format_clean_vision_summary(&clean, 112);
     if short_desc.len() < 8 {
         return None;
     }
 
-    Some((short_desc, bonus.clamp(-0.25, 0.07)))
+    Some(derive_assessment_from_text(&short_desc))
 }
 
 /// Форматирует описание кадра от Vision AI без обрыва слов на полуслове и без висячих артиклей/предлогов
@@ -840,6 +1477,7 @@ async fn run_two_factor_scene_analysis(
             description: format!("Сцена #{} (динамика {:.1}с, склеек: {})", idx + 1, scene_t, local_cuts),
             intensity,
             actions,
+            vision_assessment: None,
         });
     }
 
@@ -867,6 +1505,7 @@ async fn run_two_factor_scene_analysis(
                     description: format!("Экшн-пик звука #{} ({:.1}с)", a_idx + 1, mid_ts),
                     intensity: a_score.clamp(0.72, 0.91),
                     actions: vec!["экшен/кульминация".to_string(), "звуковой пик".to_string()],
+                    vision_assessment: None,
                 });
             }
         }
@@ -882,6 +1521,7 @@ async fn run_two_factor_scene_analysis(
                     description: format!("Звуковой пик #{} (активная речь {:.1}с)", idx + 1, mid),
                     intensity: 0.68,
                     actions: vec!["диалог".to_string(), "активность".to_string()],
+                    vision_assessment: None,
                 });
             }
         }
@@ -913,6 +1553,7 @@ async fn run_two_factor_scene_analysis(
                 description: format!("Ключевая сцена #{} ({:.0}с)", i, t),
                 intensity: 0.70,
                 actions: vec!["динамика".to_string()],
+                vision_assessment: None,
             });
         }
     }

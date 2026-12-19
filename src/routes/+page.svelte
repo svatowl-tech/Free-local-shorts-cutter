@@ -1,21 +1,45 @@
 <!-- src/routes/+page.svelte -->
 <script lang="ts">
+  import { onMount, onDestroy } from 'svelte';
   import FileUpload from '../lib/components/FileUpload.svelte';
   import SettingsPanel from '../lib/components/SettingsPanel.svelte';
   import ProgressDisplay from '../lib/components/ProgressDisplay.svelte';
   import ResultsList from '../lib/components/ResultsList.svelte';
   import VideoPlayerWithTimeline from '../lib/components/VideoPlayerWithTimeline.svelte';
   import ModelDownloader from '../lib/components/ModelDownloader.svelte';
+  import UpdateBanner from '../lib/components/UpdateBanner.svelte';
   import { pipelineStore } from '../lib/stores/pipeline';
-  import { AlertTriangle, X } from '@lucide/svelte';
+  import { runtimeSettingsStore } from '../lib/stores/runtimeSettings';
+  import { updaterStore } from '../lib/stores/updater';
+  import { AlertTriangle, X, Sparkles } from '@lucide/svelte';
 
   let showModelDownloader = false;
+  let modelManagerInitialTab: 'all' | 'whisper' | 'llm' | 'vision' | 'custom' | 'updater' = 'all';
+  let startupCheckTimer: ReturnType<typeof setTimeout> | null = null;
+
+  onMount(async () => {
+    const rt = await runtimeSettingsStore.load();
+    if (rt.auto_check_updates) {
+      startupCheckTimer = setTimeout(() => {
+        updaterStore.check({ repoOverride: rt.github_repo, manual: false });
+      }, 2200);
+    }
+  });
+
+  onDestroy(() => {
+    if (startupCheckTimer) {
+      clearTimeout(startupCheckTimer);
+      startupCheckTimer = null;
+    }
+    updaterStore.cleanup();
+  });
 
   function dismissError() {
     pipelineStore.updateError(null);
   }
 
-  function openModelManager() {
+  function openModelManager(tab: 'all' | 'whisper' | 'llm' | 'vision' | 'custom' | 'updater' = 'all') {
+    modelManagerInitialTab = tab;
     showModelDownloader = true;
   }
 
@@ -43,22 +67,36 @@
       </div>
     </div>
 
-    <!-- Actions & Status Badges -->
-    <div class="flex flex-wrap items-center gap-4 sm:gap-6">
+    <!-- Actions & Status -->
+    <div class="flex flex-wrap items-center gap-3 sm:gap-4">
+      {#if $updaterStore.updateInfo?.has_update}
+        <button
+          type="button"
+          on:click={() => openModelManager('updater')}
+          class="label-mono px-2.5 py-1 rounded-[2px] bg-[#5865f2]/20 border border-[#5865f2]/50 text-[#828cf8] hover:bg-[#5865f2] hover:text-white flex items-center gap-1.5 cursor-pointer transition-colors"
+          title="Открыть автообновление и параметры запуска"
+        >
+          <Sparkles class="h-3 w-3" />
+          <span>Доступна v{$updaterStore.updateInfo.latest_version}</span>
+        </button>
+      {/if}
+
       <button 
-        on:click={openModelManager}
+        type="button"
+        on:click={() => openModelManager('all')}
         class="label-mono hover:text-[#5865f2] transition-colors cursor-pointer border border-[rgba(226,226,224,0.15)] px-2.5 py-1 rounded-[2px] bg-[#16161a]"
       >
         Модели ИИ
       </button>
-      <div class="label-mono flex items-center gap-1.5">
+
+      <div class="label-mono hidden md:flex items-center gap-1.5">
         <span class="text-[#23c55e]">●</span> Локальная обработка
-      </div>
-      <div class="label-mono text-[#5865f2]">
-        Автономный режим
       </div>
     </div>
   </header>
+
+  <!-- GitHub Release Update Banner -->
+  <UpdateBanner />
 
   <!-- Error Alert Banner -->
   {#if $pipelineStore.error}
@@ -140,6 +178,6 @@
 
   <!-- Model Manager Modal -->
   {#if showModelDownloader}
-    <ModelDownloader onClose={closeModelManager} />
+    <ModelDownloader initialTab={modelManagerInitialTab} onClose={closeModelManager} />
   {/if}
 </div>

@@ -6,14 +6,18 @@ mod ffmpeg;
 mod whisper;
 mod analyzer;
 pub mod audio_analyzer;
+pub mod virality_ranker;
 mod text_analyzer;
 pub mod subtitles_parser;
 pub mod bumpers;
+pub mod ass_subtitles;
 mod render;
 pub mod pipeline;
 pub mod logger;
 mod commands;
 mod models;
+pub mod runtime_settings;
+pub mod updater;
 
 #[cfg(target_os = "windows")]
 use tauri::Manager;
@@ -37,6 +41,7 @@ async fn main() -> anyhow::Result<()> {
         .plugin(tauri_plugin_fs::init())
         .manage(AppState { cancel_tx })
         .manage(models::init_models_state())
+        .manage(updater::init_updater_state())
         .invoke_handler(tauri::generate_handler![
             commands::extract_audio,
             commands::transcribe_audio,
@@ -64,7 +69,18 @@ async fn main() -> anyhow::Result<()> {
             models::get_models_status,
             models::download_model,
             models::delete_model,
-            models::cancel_model_download
+            models::cancel_model_download,
+            models::add_custom_model,
+            models::remove_custom_model,
+            runtime_settings::get_runtime_settings,
+            runtime_settings::save_runtime_settings,
+            runtime_settings::reset_runtime_settings,
+            runtime_settings::get_default_app_paths,
+            updater::check_for_updates,
+            updater::download_and_launch_update,
+            updater::cancel_update_download,
+            updater::skip_update_version,
+            updater::open_external_url
         ])
         .setup(|app| {
             let augmented_path = logger::build_sidecar_env_path(app.handle());

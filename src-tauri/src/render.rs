@@ -8,18 +8,14 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AppResult, AppError};
 use tokio::sync::broadcast::Receiver;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SubtitleStyle {
-    pub font_name: String,
-    pub font_size: i32,
-    pub color: String,
-    pub placement: String,
-}
+pub use crate::ass_subtitles::{ClipVisualConfig, SubtitleStyle};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderConfig {
     pub vertical_format: bool,
     pub subtitle_style: Option<SubtitleStyle>,
+    #[serde(default)]
+    pub visual_config: Option<ClipVisualConfig>,
     pub hw_accel: bool,
 }
 
@@ -805,144 +801,19 @@ pub async fn attach_bumpers_if_enabled(
 }
 
 
-/// Конвертирует HTML цвет `#RRGGBB` в формат ASS/libass `&H00BBGGRR`
-fn to_ass_color(color: &str) -> String {
-    let trimmed = color.trim();
-    if trimmed.starts_with("&H") || trimmed.starts_with("&h") {
-        return trimmed.to_string();
-    }
-    let hex = trimmed.trim_start_matches('#');
-    if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        let r = &hex[0..2];
-        let g = &hex[2..4];
-        let b = &hex[4..6];
-        return format!("&H00{}{}{}", b.to_uppercase(), g.to_uppercase(), r.to_uppercase());
-    }
-    "&H00FFFFFF".to_string()
-}
-
-/// Формирует строку фильтра субтитров FFmpeg с экранированием путей и применением настроек стиля
+/// Формирует строку фильтра субтитров FFmpeg (нативный `.ass` или fallback `.srt`)
 fn format_subtitles_filter(
-    srt_file: &Path,
+    sub_file: &Path,
     custom_style: Option<&SubtitleStyle>,
 ) -> String {
-    let srt_escaped = srt_file
-        .to_string_lossy()
-        .replace('\\', "/")
-        .replace(':', "\\:")
-        .replace('\'', "\\'")
-        .replace('[', "\\[")
-        .replace(']', "\\]");
-
-    if let Some(style) = custom_style {
-        let font = if style.font_name.is_empty() || style.font_name.eq_ignore_ascii_case("Inter") {
-            "Arial".to_string()
-        } else {
-            style.font_name.clone()
-        };
-        let font_size = if style.font_size <= 0 { 20 } else { style.font_size.min(28) };
-        let primary_color = to_ass_color(&style.color);
-        let alignment = match style.placement.as_str() {
-            "top" => 8,
-            "middle" | "center" => 5,
-            _ => 2, // bottom center
-        };
-        format!(
-            "subtitles='{}':force_style='FontName={},FontSize={},PrimaryColour={},OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,Bold=1,Alignment={},MarginV=38'",
-            srt_escaped, font, font_size, primary_color, alignment
-        )
-    } else {
-        format!(
-            "subtitles='{}':force_style='FontName=Arial,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,Bold=1,Alignment=2,MarginV=38'",
-            srt_escaped
-        )
-    }
+    let is_ass = sub_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.eq_ignore_ascii_case("ass"))
+        .unwrap_or(false);
+    crate::ass_subtitles::format_subtitles_filter_for_file(sub_file, is_ass, custom_style)
 }
 
-/// Вырезает и сдвигает по времени субтитры для конкретного клипа `[start_sec, start_sec + duration_sec]`.
-/// Дополнительно контролирует естественную длительность каждой фразы внутри клипа и исключает наслоение соседних реплик,
-/// чтобы субтитры появлялись строго в момент произнесения фразы и исчезали сразу после её завершения.
-async fn create_clip_srt(
-    full_srt_path: &Path,
-    start_sec: f64,
-    duration_sec: f64,
-) -> Option<PathBuf> {
-    let content = tokio::fs::read_to_string(full_srt_path).await.ok()?;
-    let all_fragments = crate::text_analyzer::parse_srt(&content);
-    let end_sec = start_sec + duration_sec;
-
-    let mut selected: Vec<crate::text_analyzer::SubtitleFragment> = Vec::new();
-
-    for frag in all_fragments {
-        if frag.end <= start_sec + 0.08 || frag.start >= end_sec - 0.08 {
-            continue;
-        }
-        if crate::whisper::is_whisper_hallucination(&frag.text) {
-            continue;
-        }
-
-        let mut rel_start = (frag.start - start_sec).max(0.0);
-        let mut rel_end = (frag.end - start_sec).min(duration_sec);
-        let cue_dur = rel_end - rel_start;
-        if cue_dur < 0.20 {
-            continue;
-        }
-
-        // Контроль максимальной длительности удержания одного титра на экране по длине фразы в живой актерской речи
-        let char_count = frag.text.chars().filter(|c| !c.is_whitespace()).count().max(1);
-        let word_count = frag.text.split_whitespace().count().max(1);
-        let natural_dur = (0.28 + (char_count as f64) / 11.5)
-            .max((word_count as f64) * 0.40)
-            .clamp(0.65, 5.20);
-
-        // Если титр висит дольше естественной длительности речи — закрываем его сразу по окончании фразы
-        if cue_dur > natural_dur * 1.25 + 0.25 {
-            rel_end = (rel_start + natural_dur).min(duration_sec);
-        }
-
-        // Гарантируем чистый зазор 60 мс после предыдущего титра, чтобы реплики не слипались
-        if let Some(prev) = selected.last_mut() {
-            if rel_start < prev.end + 0.05 {
-                if prev.end - prev.start > 0.60 {
-                    prev.end = (rel_start - 0.05).max(prev.start + 0.40);
-                }
-                rel_start = rel_start.max(prev.end + 0.05);
-            }
-        }
-
-        if rel_end - rel_start >= 0.22 {
-            let (_, clean_cue_text) = crate::subtitles_parser::extract_srt_character_prefix(&frag.text);
-            selected.push(crate::text_analyzer::SubtitleFragment {
-                start: rel_start,
-                end: rel_end,
-                text: clean_cue_text.trim().to_string(),
-            });
-        }
-    }
-
-    if selected.is_empty() {
-        return None;
-    }
-
-    let mut clip_cues = String::new();
-    for (idx, cue) in selected.iter().enumerate() {
-        clip_cues.push_str(&format!(
-            "{}\n{} --> {}\n{}\n\n",
-            idx + 1,
-            crate::whisper::format_srt_timestamp(cue.start),
-            crate::whisper::format_srt_timestamp(cue.end),
-            cue.text
-        ));
-    }
-
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let temp_srt = std::env::temp_dir().join(format!("vc_clip_sub_{}_{}.srt", std::process::id(), ts));
-    tokio::fs::write(&temp_srt, clip_cues).await.ok()?;
-    Some(temp_srt)
-}
 
 /// Внутренний исполнитель FFmpeg для рендера одного клипа с заданным выражением горизонтального кропа `crop_x_expr`
 async fn execute_ffmpeg_clip_render(
@@ -974,68 +845,111 @@ async fn execute_ffmpeg_clip_render(
         "make_zero".to_string(),
     ];
 
-    let mut vf_filters = Vec::new();
+    let visual = config.visual_config.clone().unwrap_or_default();
+    let framing_mode = visual.framing_mode.as_str();
 
-    if config.vertical_format {
-        let expr = crop_x_expr
-            .unwrap_or("min(max(0, iw*0.500 - (ih*(9/16))/2), iw-(ih*(9/16)))");
-        let crop_filter = format!(
-            "crop=w='ih*(9/16)':h='ih':x='{}':y=0,scale=1080:1920:flags=lanczos",
-            expr
-        );
-        vf_filters.push(crop_filter);
+    // Постобработка итогового холста: акцент-зум, цветокоррекция (eq), виньетка и субтитры (последним шагом)
+    let mut post_effects: Vec<String> = Vec::new();
+    let (target_w, target_h) = if config.vertical_format {
+        (1080, 1920)
+    } else {
+        (1920, 1080)
+    };
+
+    if visual.accent_zoom {
+        let amp = (visual.accent_zoom_strength - 1.0).clamp(0.02, 0.14);
+        post_effects.push(format!(
+            "scale=w='trunc({}*(1+{:.3}*abs(sin(PI*t/6.5)))/2)*2':h='trunc({}*(1+{:.3}*abs(sin(PI*t/6.5)))/2)*2':eval=frame,crop={}:{}:(iw-{})/2:(ih-{})/2",
+            target_w, amp, target_h, amp, target_w, target_h, target_w, target_h
+        ));
     }
 
-    if let Some(clip_srt) = temp_clip_srt {
-        let srt_escaped = clip_srt
-            .to_string_lossy()
-            .replace('\\', "/")
-            .replace(':', "\\:")
-            .replace('\'', "\\'")
-            .replace('[', "\\[")
-            .replace(']', "\\]");
+    if (visual.color_contrast - 1.0).abs() > 0.01
+        || (visual.color_saturation - 1.0).abs() > 0.01
+        || visual.color_brightness.abs() > 0.005
+    {
+        post_effects.push(format!(
+            "eq=contrast={:.2}:saturation={:.2}:brightness={:.2}",
+            visual.color_contrast.clamp(0.75, 1.40),
+            visual.color_saturation.clamp(0.65, 1.60),
+            visual.color_brightness.clamp(-0.20, 0.20)
+        ));
+    }
 
-        let mut sub_filter = format!("subtitles='{}'", srt_escaped);
+    if visual.vignette {
+        post_effects.push("vignette=PI/5".to_string());
+    }
 
-        if let Some(ref style) = config.subtitle_style {
-            // Заменяем веб-шрифт Inter на системный Arial, чтобы libass не тратил время на поиск fallback-шрифтов
-            let font = if style.font_name.is_empty() || style.font_name.eq_ignore_ascii_case("Inter") {
-                "Arial".to_string()
-            } else {
-                style.font_name.clone()
-            };
-            let font_size = if style.font_size <= 0 { 18 } else { style.font_size.min(28) };
-            let primary_color = to_ass_color(&style.color);
-            let alignment = match style.placement.as_str() {
-                "top" => 8,
-                "middle" | "center" => 5,
-                _ => 2, // bottom center
-            };
-            sub_filter.push_str(&format!(
-                ":force_style='FontName={},FontSize={},PrimaryColour={},OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,Bold=1,Alignment={},MarginV=38'",
-                font, font_size, primary_color, alignment
-            ));
+    if let Some(clip_sub) = temp_clip_srt {
+        post_effects.push(format_subtitles_filter(
+            clip_sub,
+            config.subtitle_style.as_ref(),
+        ));
+    }
+
+    let use_blur_fc = config.vertical_format && (framing_mode == "blur_backdrop" || framing_mode == "hybrid_blur");
+
+    if use_blur_fc {
+        let blur_r = visual.blur_strength.clamp(4.0, 38.0).round() as i32;
+        let blur_dim = visual.blur_dim.clamp(0.0, 0.60);
+        let post_chain = if post_effects.is_empty() {
+            String::new()
         } else {
-            sub_filter.push_str(":force_style='FontName=Arial,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,Bold=1,Alignment=2,MarginV=38'");
+            format!(",{}", post_effects.join(","))
+        };
+        let fg_stage = if framing_mode == "hybrid_blur" {
+            "crop=w='min(iw,ih*0.85)':h='ih':x='(iw-ow)/2':y=0,scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos"
+        } else {
+            "scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos"
+        };
+        let filter_complex = format!(
+            "[0:v]split=2[bg][fg];\
+             [bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=luma_radius={}:luma_power=2,eq=brightness=-{:.2}:saturation=0.92,scale=1080:1920:flags=bilinear[bg_out];\
+             [fg]{}[fg_out];\
+             [bg_out][fg_out]overlay=(W-w)/2:(H-h)/2,setsar=1{}[vout]",
+            blur_r, blur_dim, fg_stage, post_chain
+        );
+        args.push("-filter_complex".to_string());
+        args.push(filter_complex);
+        args.push("-map".to_string());
+        args.push("[vout]".to_string());
+        args.push("-map".to_string());
+        args.push("0:a?".to_string());
+    } else {
+        let mut vf_filters = Vec::new();
+        if config.vertical_format {
+            let expr = crop_x_expr
+                .unwrap_or("min(max(0, iw*0.500 - (ih*(9/16))/2), iw-(ih*(9/16)))");
+            let crop_filter = format!(
+                "crop=w='ih*(9/16)':h='ih':x='{}':y=0,scale=1080:1920:flags=lanczos,setsar=1",
+                expr
+            );
+            vf_filters.push(crop_filter);
+        } else if visual.accent_zoom {
+            vf_filters.push("scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1".to_string());
         }
-
-        vf_filters.push(sub_filter);
+        vf_filters.extend(post_effects);
+        if !vf_filters.is_empty() {
+            args.push("-vf".to_string());
+            args.push(vf_filters.join(","));
+        }
     }
 
-    if !vf_filters.is_empty() {
-        args.push("-vf".to_string());
-        args.push(vf_filters.join(","));
+    // Аудио-мастеринг: нормализация громкости EBU R128 (-14 LUFS) + анти-клик микро-фейд 40 мс
+    let mut af_filters = Vec::new();
+    if visual.normalize_audio {
+        af_filters.push("loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000".to_string());
     }
-
-    // Анти-клик микро-фейд 40 мс на входе и выходе клипа (полностью устраняет цифровые щелчки на границах нарезки аудио)
     if duration_sec >= 0.25 {
         let fade_out_start = (duration_sec - 0.040).max(0.05);
-        let af_filter = format!(
+        af_filters.push(format!(
             "afade=t=in:st=0:d=0.040,afade=t=out:st={:.3}:d=0.040",
             fade_out_start
-        );
+        ));
+    }
+    if !af_filters.is_empty() {
         args.push("-af".to_string());
-        args.push(af_filter);
+        args.push(af_filters.join(","));
     }
 
     // Кодеки видео и аудио (максимальная совместимость со всеми устройствами)
@@ -1191,10 +1105,16 @@ pub async fn render_clip(
         }
     }
 
-    // Преобразование в вертикальный формат 9:16 (Shorts / Reels / TikTok) с динамическим ведением лиц внутри клипа
+    let framing_mode = config
+        .visual_config
+        .as_ref()
+        .map(|v| v.framing_mode.as_str())
+        .unwrap_or("smart_crop");
+
+    // Преобразование в вертикальный формат 9:16 с динамическим ведением лиц (для режима smart_crop)
     let mut initial_crop_expr: Option<String> = None;
     let mut used_ratios: Vec<f64> = Vec::new();
-    if config.vertical_format {
+    if config.vertical_format && framing_mode == "smart_crop" {
         let (crop_x_expr, tracking_summary, track_ratios) =
             build_dynamic_face_crop_expr(&video_path, start_sec, duration_sec, &app_handle).await;
         crate::logger::emit_log(
@@ -1207,13 +1127,21 @@ pub async fn render_clip(
         used_ratios = track_ratios;
     }
 
-    // Формируем индивидуальный синхронизированный SRT-файл для таймкода данного клипа [start_sec .. start_sec + duration_sec]
+    // Формируем синхронизированные субтитры (ASS или SRT) для данного клипа
     let mut active_start_sec = start_sec;
     let mut active_duration_sec = duration_sec;
     let mut temp_clip_srt: Option<PathBuf> = None;
     if let Some(ref srt) = srt_path {
         if srt.exists() {
-            temp_clip_srt = create_clip_srt(srt, active_start_sec, active_duration_sec).await;
+            temp_clip_srt = crate::ass_subtitles::create_clip_subtitle_file(
+                srt,
+                active_start_sec,
+                active_duration_sec,
+                config.vertical_format,
+                config.subtitle_style.as_ref(),
+            )
+            .await
+            .map(|(p, _)| p);
         }
     }
 
@@ -1272,11 +1200,8 @@ pub async fn render_clip(
         }
     }
 
-    // 2. ФИНАЛЬНЫЙ КОНТРОЛЬ ЛИЦ В ГОТОВОМ 9:16 ШОРТСЕ:
-    // Если в отрендеренной вертикальной обрезке не зафиксировано ни одного лица (0 кадров с лицом),
-    // значит окно кропа промахнулось мимо персонажа. Выполняем глубокое сканирование полноценного 16:9 оригинала
-    // и, если в оригинале есть лица, автоматически пересобираем шортс с исправленной траекторией кадрирования!
-    if res.is_ok() && config.vertical_format && output_path.exists() {
+    // 2. ФИНАЛЬНЫЙ КОНТРОЛЬ ЛИЦ В ГОТОВОМ 9:16 ШОРТСЕ (только для режима smart_crop, т.к. blur_backdrop сохраняет 100% кадра):
+    if res.is_ok() && config.vertical_format && framing_mode == "smart_crop" && output_path.exists() {
         verify_and_repair_cropped_short_faces(
             &video_path,
             active_start_sec,
@@ -2071,7 +1996,15 @@ async fn verify_and_repair_short_audio_with_whisper(
     // 4. Пересоздаем синхронизированные субтитры для обновленного интервала `[repaired_start .. repaired_start + repaired_dur]`
     let mut new_temp_srt = if let Some(sp) = project_srt_path {
         if sp.exists() {
-            create_clip_srt(sp, repaired_start, repaired_dur).await
+            crate::ass_subtitles::create_clip_subtitle_file(
+                sp,
+                repaired_start,
+                repaired_dur,
+                config.vertical_format,
+                config.subtitle_style.as_ref(),
+            )
+            .await
+            .map(|(p, _)| p)
         } else {
             None
         }
@@ -2264,7 +2197,15 @@ async fn verify_and_repair_short_audio_with_whisper(
 
                     let srt_v2 = if let Some(sp) = project_srt_path {
                         if sp.exists() {
-                            create_clip_srt(sp, repaired_start, dur_v2).await
+                            crate::ass_subtitles::create_clip_subtitle_file(
+                                sp,
+                                repaired_start,
+                                dur_v2,
+                                config.vertical_format,
+                                config.subtitle_style.as_ref(),
+                            )
+                            .await
+                            .map(|(p, _)| p)
                         } else {
                             None
                         }
@@ -4222,6 +4163,7 @@ pub async fn render_highlights_assembly(
     srt_path: Option<PathBuf>,
     vertical_format: bool,
     subtitle_style: Option<SubtitleStyle>,
+    visual_config: Option<ClipVisualConfig>,
     app_handle: AppHandle,
     mut cancel_rx: Receiver<()>,
 ) -> AppResult<()> {
@@ -4285,16 +4227,46 @@ pub async fn render_highlights_assembly(
         };
         let mut vf_filters: Vec<String> = vec![scale_filter.to_string()];
 
+        if let Some(ref vc) = visual_config {
+            if (vc.color_contrast - 1.0).abs() > 0.01
+                || (vc.color_saturation - 1.0).abs() > 0.01
+                || vc.color_brightness.abs() > 0.005
+            {
+                vf_filters.push(format!(
+                    "eq=contrast={:.2}:saturation={:.2}:brightness={:.2}",
+                    vc.color_contrast.clamp(0.75, 1.40),
+                    vc.color_saturation.clamp(0.65, 1.60),
+                    vc.color_brightness.clamp(-0.20, 0.20)
+                ));
+            }
+            if vc.vignette {
+                vf_filters.push("vignette=PI/5".to_string());
+            }
+        }
+
         // В хайлайты ОБЯЗАТЕЛЬНО включаем субтитры, если файл субтитров доступен
         let mut temp_seg_srt: Option<PathBuf> = None;
         if let Some(ref sp) = srt_path {
-            if let Some(seg_srt) = create_clip_srt(sp, start_sec, dur).await {
-                let sub_filter = format_subtitles_filter(&seg_srt, subtitle_style.as_ref());
+            if let Some((seg_sub, _)) = crate::ass_subtitles::create_clip_subtitle_file(
+                sp,
+                start_sec,
+                dur,
+                vertical_format,
+                subtitle_style.as_ref(),
+            )
+            .await
+            {
+                let sub_filter = format_subtitles_filter(&seg_sub, subtitle_style.as_ref());
                 vf_filters.push(sub_filter);
-                temp_seg_srt = Some(seg_srt);
+                temp_seg_srt = Some(seg_sub);
             }
         }
         let vf_arg = vf_filters.join(",");
+        let af_arg = if visual_config.as_ref().map(|v| v.normalize_audio).unwrap_or(true) {
+            "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000".to_string()
+        } else {
+            "aresample=48000".to_string()
+        };
 
         let args = vec![
             "-y".to_string(),
@@ -4307,7 +4279,7 @@ pub async fn render_highlights_assembly(
             "-vf".to_string(),
             vf_arg,
             "-af".to_string(),
-            "aresample=48000".to_string(),
+            af_arg,
             "-c:v".to_string(),
             "libx264".to_string(),
             "-preset".to_string(),
@@ -4625,10 +4597,18 @@ pub async fn render_talk_video_assembly(
         // В монтаж разговорного видео (has_char_filter = false) субтитры НЕ включаем!
         let mut temp_blk_srt: Option<PathBuf> = None;
         if has_char_filter {
-            if let Some(blk_srt) = create_clip_srt(srt, st, dur).await {
-                let sub_filter = format_subtitles_filter(&blk_srt, subtitle_style.as_ref());
+            if let Some((blk_sub, _)) = crate::ass_subtitles::create_clip_subtitle_file(
+                srt,
+                st,
+                dur,
+                vertical_format,
+                subtitle_style.as_ref(),
+            )
+            .await
+            {
+                let sub_filter = format_subtitles_filter(&blk_sub, subtitle_style.as_ref());
                 vf_filters.push(sub_filter);
-                temp_blk_srt = Some(blk_srt);
+                temp_blk_srt = Some(blk_sub);
             }
         }
         let vf_arg = vf_filters.join(",");

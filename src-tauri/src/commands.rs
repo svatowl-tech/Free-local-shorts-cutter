@@ -248,6 +248,7 @@ pub async fn render_clips_from_fragments(
     let render_config = crate::render::RenderConfig {
         vertical_format: config.vertical_format,
         subtitle_style: config.subtitle_style.clone(),
+        visual_config: config.visual_config.clone(),
         hw_accel: true,
     };
 
@@ -390,6 +391,7 @@ pub async fn render_clips_from_fragments(
             srt_path.clone(),
             false, // Хайлайты — ВСЕГДА полноэкранный 16:9 альбомный ролик из оригинального видео
             config.subtitle_style.clone(),
+            config.visual_config.clone(),
             app.clone(),
             cancel_rx.resubscribe(),
         ).await {
