@@ -149,7 +149,7 @@ fn select_best_asset_for_platform(assets: &[GhAsset]) -> Option<UpdateAssetInfo>
             continue;
         }
         let lower = asset.name.to_lowercase();
-        let (score, kind, is_installer) = if os == "windows" {
+        let (mut score, kind, is_installer) = if os == "windows" {
             if lower.ends_with(".exe") {
                 let mut s = 100;
                 if lower.contains("setup") || lower.contains("nsis") {
