@@ -2,7 +2,7 @@
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter};
 use serde::{Deserialize, Serialize};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use tokio::sync::broadcast::Receiver;
 use crate::render::{ClipVisualConfig, RenderConfig, SubtitleStyle};
 

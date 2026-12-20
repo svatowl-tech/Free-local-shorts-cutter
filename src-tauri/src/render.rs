@@ -785,7 +785,6 @@ pub async fn attach_bumpers_if_enabled(
             return Err(AppError::Pipeline("Операция отменена пользователем.".to_string()));
         }
         _ = &mut timeout_fut => {
-            let _ = child.kill();
             stderr_log.push_str("\nПревышен таймаут FFmpeg (120с) при склейке заставок.");
         }
     }

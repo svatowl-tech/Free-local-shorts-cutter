@@ -51,7 +51,7 @@ const createUpdaterStore = () => {
 
   const check = async (options?: { repoOverride?: string; manual?: boolean }): Promise<UpdateCheckResult | null> => {
     const manual = options?.manual ?? false;
-    update((s) => ({ ...s, checking: true, error: null }));
+    update((s) => ({ ...s, checking: true, error: null, lastMessage: null }));
 
     if (!isTauriRuntime()) {
       update((s) => ({
@@ -165,8 +165,8 @@ const createUpdaterStore = () => {
   const dismissBanner = () => update((s) => ({ ...s, bannerDismissed: true }));
   const reopenBanner = () => update((s) => ({ ...s, bannerDismissed: false }));
 
-  const openReleasePage = async (): Promise<void> => {
-    const url = get(store).updateInfo?.release_url;
+  const openReleasePage = async (overrideUrl?: string): Promise<void> => {
+    const url = overrideUrl || get(store).updateInfo?.release_url;
     if (!url) return;
     if (isTauriRuntime()) {
       try {

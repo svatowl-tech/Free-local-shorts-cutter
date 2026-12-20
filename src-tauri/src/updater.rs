@@ -17,14 +17,24 @@ use crate::runtime_settings::{
     load_runtime_settings, normalize_github_repo, save_runtime_settings_to_disk,
 };
 
+#[derive(Clone, Debug)]
+struct CachedReleaseEntry {
+    repo: String,
+    etag: Option<String>,
+    checked_at: u64,
+    release: GhRelease,
+}
+
 #[derive(Clone)]
 pub struct UpdaterState {
     pub downloading: Arc<Mutex<bool>>,
+    cached_release: Arc<Mutex<Option<CachedReleaseEntry>>>,
 }
 
 pub fn init_updater_state() -> UpdaterState {
     UpdaterState {
         downloading: Arc::new(Mutex::new(false)),
+        cached_release: Arc::new(Mutex::new(None)),
     }
 }
 
@@ -64,7 +74,7 @@ pub struct UpdateProgressPayload {
     pub file_path: Option<String>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Clone, Debug)]
 struct GhAsset {
     name: String,
     browser_download_url: String,
@@ -72,7 +82,7 @@ struct GhAsset {
     size: u64,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Clone, Debug)]
 struct GhRelease {
     tag_name: String,
     #[serde(default)]
@@ -262,9 +272,206 @@ fn emit_update_progress(
     );
 }
 
+fn decode_percent_basic(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn parse_human_size_to_bytes(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    let mut parts = trimmed.split_whitespace();
+    let num: f64 = parts.next()?.replace(',', ".").parse().ok()?;
+    let unit = parts.next()?.to_ascii_uppercase();
+    let mult: f64 = match unit.as_str() {
+        "B" | "BYTES" => 1.0,
+        "KB" | "KIB" => 1024.0,
+        "MB" | "MIB" => 1024.0 * 1024.0,
+        "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((num * mult).round().max(0.0) as u64)
+}
+
+fn parse_assets_from_expanded_html(html: &str) -> Vec<GhAsset> {
+    let mut assets = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(pos) = html[cursor..].find("href=\"") {
+        let href_start = cursor + pos + 6;
+        let Some(end_rel) = html[href_start..].find('"') else {
+            break;
+        };
+        let href = &html[href_start..href_start + end_rel];
+        cursor = href_start + end_rel + 1;
+
+        if !href.contains("/releases/download/") {
+            continue;
+        }
+        let full_url = if href.starts_with("https://") {
+            href.to_string()
+        } else if href.starts_with('/') {
+            format!("https://github.com{}", href)
+        } else {
+            continue;
+        };
+        if !is_allowed_github_url(&full_url) {
+            continue;
+        }
+
+        let raw_name = href.rsplit('/').next().unwrap_or("").split('?').next().unwrap_or("");
+        if raw_name.is_empty() {
+            continue;
+        }
+        let decoded_name = decode_percent_basic(raw_name);
+
+        let li_end = html[cursor..].find("</li>").map(|idx| cursor + idx).unwrap_or((cursor + 2400).min(html.len()));
+        let block = &html[cursor..li_end];
+        let mut parsed_size = 0u64;
+        for span_chunk in block.split('>') {
+            let candidate = span_chunk.split('<').next().unwrap_or("").trim();
+            if candidate.ends_with(" MB")
+                || candidate.ends_with(" GB")
+                || candidate.ends_with(" KB")
+                || candidate.ends_with(" Bytes")
+            {
+                if let Some(sz) = parse_human_size_to_bytes(candidate) {
+                    parsed_size = sz;
+                    break;
+                }
+            }
+        }
+
+        if !assets.iter().any(|a: &GhAsset| a.browser_download_url == full_url) {
+            assets.push(GhAsset {
+                name: decoded_name,
+                browser_download_url: full_url,
+                size: parsed_size,
+            });
+        }
+    }
+    assets
+}
+
+fn extract_xml_tag_value(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{}", tag);
+    let close = format!("</{}>", tag);
+    let start_pos = xml.find(&open)?;
+    let after_open = xml[start_pos..].find('>')? + start_pos + 1;
+    let end_pos = xml[after_open..].find(&close)? + after_open;
+    Some(xml[after_open..end_pos].trim().to_string())
+}
+
+async fn fetch_release_via_github_web(
+    client: &reqwest::Client,
+    repo: &str,
+) -> AppResult<Option<GhRelease>> {
+    let latest_web_url = format!("https://github.com/{}/releases/latest", repo);
+    let resp = client
+        .get(&latest_web_url)
+        .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .send()
+        .await
+        .map_err(|e| AppError::Anyhow(anyhow::anyhow!("Не удалось подключиться к github.com: {}", e)))?;
+
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        return Err(AppError::Anyhow(anyhow::anyhow!(
+            "GitHub вернул ошибку HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let final_url = resp.url().as_str().to_string();
+    let tag_raw = match final_url.split_once("/releases/tag/") {
+        Some((_, after)) => after.split(['?', '#']).next().unwrap_or("").trim().to_string(),
+        None => return Ok(None),
+    };
+    if tag_raw.is_empty() {
+        return Ok(None);
+    }
+    let tag_name = decode_percent_basic(&tag_raw);
+
+    let canonical_repo = final_url
+        .strip_prefix("https://github.com/")
+        .and_then(|s| s.split("/releases/tag/").next())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(repo)
+        .to_string();
+
+    let expanded_url = format!(
+        "https://github.com/{}/releases/expanded_assets/{}",
+        canonical_repo, tag_raw
+    );
+    let assets = match client
+        .get(&expanded_url)
+        .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .header("Accept", "text/html,*/*")
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => {
+            let html = r.text().await.unwrap_or_default();
+            parse_assets_from_expanded_html(&html)
+        }
+        _ => Vec::new(),
+    };
+
+    let mut release_name: Option<String> = None;
+    let mut published_at: Option<String> = None;
+    let atom_url = format!("https://github.com/{}/releases.atom", canonical_repo);
+    if let Ok(atom_resp) = client
+        .get(&atom_url)
+        .header("User-Agent", "Mozilla/5.0 (compatible; VideoCutterPro/2.3)")
+        .header("Accept", "application/atom+xml,application/xml,text/xml")
+        .send()
+        .await
+    {
+        if atom_resp.status().is_success() {
+            if let Ok(xml) = atom_resp.text().await {
+                let tag_marker = format!("/releases/tag/{}", tag_raw);
+                for entry in xml.split("<entry>").skip(1) {
+                    if entry.contains(&tag_marker) || entry.contains(&tag_name) {
+                        release_name = extract_xml_tag_value(entry, "title");
+                        published_at = extract_xml_tag_value(entry, "updated");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Some(GhRelease {
+        tag_name,
+        name: release_name,
+        body: None,
+        html_url: final_url,
+        published_at,
+        assets,
+    }))
+}
+
 #[tauri::command]
 pub async fn check_for_updates(
     app_handle: AppHandle,
+    state: State<'_, UpdaterState>,
     repo_override: Option<String>,
     ignore_skipped: Option<bool>,
 ) -> AppResult<UpdateCheckResult> {
@@ -276,28 +483,127 @@ pub async fn check_for_updates(
             .unwrap_or(&settings.github_repo),
     );
     let current_version = env!("CARGO_PKG_VERSION").to_string();
-    let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
+    let now_ts = current_unix_ts();
+    let force_live = ignore_skipped.unwrap_or(false);
 
-    let client = reqwest::Client::builder()
-        .user_agent(format!("VideoCutterPro/{}", current_version))
-        .connect_timeout(std::time::Duration::from_secs(12))
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| AppError::Anyhow(anyhow::anyhow!("Ошибка создания HTTP-клиента: {}", e)))?;
+    // Для автоматических фоновых проверок используем локальный кэш (TTL 10 минут), чтобы не расходовать лимит GitHub API
+    let (cached_for_repo, cached_etag) = {
+        let guard = state.cached_release.lock().await;
+        match guard.as_ref() {
+            Some(entry) if entry.repo.eq_ignore_ascii_case(&repo) => {
+                let is_fresh = now_ts.saturating_sub(entry.checked_at) < 600;
+                (
+                    if !force_live && is_fresh {
+                        Some(entry.release.clone())
+                    } else {
+                        None
+                    },
+                    entry.etag.clone(),
+                )
+            }
+            _ => (None, None),
+        }
+    };
 
-    let response = client
-        .get(&api_url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| {
-            AppError::Anyhow(anyhow::anyhow!(
-                "Не удалось связаться с GitHub для проверки обновлений: {}",
-                e
+    let release_opt: Option<GhRelease> = if let Some(cached) = cached_for_repo {
+        Some(cached)
+    } else {
+        let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
+        let client = reqwest::Client::builder()
+            .user_agent(format!(
+                "VideoCutterPro/{} (+https://github.com/{})",
+                current_version, repo
             ))
-        })?;
+            .redirect(reqwest::redirect::Policy::limited(8))
+            .connect_timeout(std::time::Duration::from_secs(12))
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .map_err(|e| AppError::Anyhow(anyhow::anyhow!("Ошибка создания HTTP-клиента: {}", e)))?;
 
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        let mut req = client
+            .get(&api_url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(ref etag) = cached_etag {
+            req = req.header("If-None-Match", etag);
+        }
+
+        let mut fetched_release: Option<GhRelease> = None;
+        let mut api_err_msg: Option<String> = None;
+        let mut try_web_fallback = false;
+        let mut new_etag: Option<String> = cached_etag.clone();
+
+        match req.send().await {
+            Ok(response) => {
+                let status = response.status();
+                if status == reqwest::StatusCode::NOT_MODIFIED {
+                    let guard = state.cached_release.lock().await;
+                    if let Some(entry) = guard.as_ref().filter(|e| e.repo.eq_ignore_ascii_case(&repo)) {
+                        fetched_release = Some(entry.release.clone());
+                    } else {
+                        try_web_fallback = true;
+                    }
+                } else if status.is_success() {
+                    new_etag = response
+                        .headers()
+                        .get(reqwest::header::ETAG)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    match response.json::<GhRelease>().await {
+                        Ok(rel) => fetched_release = Some(rel),
+                        Err(e) => {
+                            api_err_msg = Some(format!("Не удалось разобрать ответ GitHub Releases: {}", e));
+                            try_web_fallback = true;
+                        }
+                    }
+                } else if status == reqwest::StatusCode::NOT_FOUND {
+                    // Проверяем веб-страницу на случай редиректа/кэша GitHub; если и там нет — релизов пока нет
+                    try_web_fallback = true;
+                } else {
+                    // HTTP 403 Forbidden / 429 Too Many Requests (лимит API 60 req/hr) или 5xx -> переключаемся на прямой веб-запрос github.com
+                    api_err_msg = Some(format!("GitHub API вернул ошибку HTTP {}", status));
+                    try_web_fallback = true;
+                }
+            }
+            Err(e) => {
+                api_err_msg = Some(format!(
+                    "Не удалось связаться с GitHub API для проверки обновлений: {}",
+                    e
+                ));
+                try_web_fallback = true;
+            }
+        }
+
+        let final_release = if try_web_fallback {
+            match fetch_release_via_github_web(&client, &repo).await {
+                Ok(Some(web_rel)) => Some(web_rel),
+                Ok(None) => None,
+                Err(web_err) => {
+                    return Err(AppError::Anyhow(anyhow::anyhow!(
+                        "{}. Резервная проверка github.com тоже не удалась: {}",
+                        api_err_msg.unwrap_or_else(|| "GitHub API недоступен".to_string()),
+                        web_err
+                    )));
+                }
+            }
+        } else {
+            fetched_release
+        };
+
+        if let Some(ref rel) = final_release {
+            let mut guard = state.cached_release.lock().await;
+            *guard = Some(CachedReleaseEntry {
+                repo: repo.clone(),
+                etag: new_etag,
+                checked_at: now_ts,
+                release: rel.clone(),
+            });
+        }
+
+        final_release
+    };
+
+    let Some(release) = release_opt else {
         return Ok(UpdateCheckResult {
             current_version: current_version.clone(),
             latest_version: current_version,
@@ -309,23 +615,9 @@ pub async fn check_for_updates(
             skipped: false,
             asset: None,
             github_repo: repo,
-            checked_at: current_unix_ts(),
+            checked_at: now_ts,
         });
-    }
-
-    if !response.status().is_success() {
-        return Err(AppError::Anyhow(anyhow::anyhow!(
-            "GitHub API вернул ошибку HTTP {}",
-            response.status()
-        )));
-    }
-
-    let release: GhRelease = response.json().await.map_err(|e| {
-        AppError::Anyhow(anyhow::anyhow!(
-            "Не удалось разобрать ответ GitHub Releases: {}",
-            e
-        ))
-    })?;
+    };
 
     let latest_version = release
         .tag_name
@@ -333,7 +625,7 @@ pub async fn check_for_updates(
         .trim_start_matches(['v', 'V'])
         .to_string();
     let has_update = is_newer_version(&latest_version, &current_version);
-    let skipped = !ignore_skipped.unwrap_or(false)
+    let skipped = !force_live
         && settings
             .skipped_version
             .as_deref()
@@ -367,7 +659,7 @@ pub async fn check_for_updates(
         skipped,
         asset,
         github_repo: repo,
-        checked_at: current_unix_ts(),
+        checked_at: now_ts,
     })
 }
 

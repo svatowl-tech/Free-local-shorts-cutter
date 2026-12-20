@@ -496,16 +496,14 @@
             </button>
           {/if}
 
-          {#if updateInfo?.release_url}
-            <button
-              type="button"
-              on:click={() => updaterStore.openReleasePage()}
-              class="btn py-2 px-3 rounded-[2px] text-[10px] font-mono text-[rgba(226,226,224,0.7)] hover:text-white flex items-center gap-1 cursor-pointer"
-            >
-              <ExternalLink class="h-3 w-3" />
-              <span>Релизы</span>
-            </button>
-          {/if}
+          <button
+            type="button"
+            on:click={() => updaterStore.openReleasePage(updateInfo?.release_url || `https://github.com/${(draft.github_repo || 'svatowl-tech/Free-local-shorts-cutter').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\/+$/, '')}/releases`)}
+            class="btn py-2 px-3 rounded-[2px] text-[10px] font-mono text-[rgba(226,226,224,0.7)] hover:text-white flex items-center gap-1 cursor-pointer"
+          >
+            <ExternalLink class="h-3 w-3" />
+            <span>Релизы</span>
+          </button>
         </div>
 
         {#if $updaterStore.error}
