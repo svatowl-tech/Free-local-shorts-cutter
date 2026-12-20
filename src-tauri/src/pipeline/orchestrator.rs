@@ -1459,6 +1459,9 @@ pub async fn run_pipeline(
     let mut exported_smm_targets: Vec<(PathBuf, f64, f64, String)> = Vec::new();
     let total_clips = selected_intervals.len();
     for (i, item) in selected_intervals.iter().enumerate() {
+        if cancel_rx.try_recv().is_ok() {
+            return Err(AppError::Pipeline("Пайплайн отменён пользователем.".to_string()));
+        }
         let start_sec = item.0;
         let end_sec = item.1;
         let duration = end_sec - start_sec;
@@ -1502,13 +1505,14 @@ pub async fn run_pipeline(
             cancel_rx.resubscribe()
         ).await?;
 
-        let _ = crate::render::attach_bumpers_if_enabled(
+        crate::render::attach_bumpers_if_enabled(
             &clip_path,
             config.bumper_config.as_ref(),
             config.vertical_format,
             &video_path,
             &app_handle,
-        ).await;
+            cancel_rx.resubscribe(),
+        ).await?;
 
         exported_smm_targets.push((clip_path.clone(), actual_start, actual_end, "shorts".to_string()));
         generated_clips.push(clip_path);
@@ -1560,13 +1564,14 @@ pub async fn run_pipeline(
                 &format!("Предупреждение при сборке хайлайтов: {}", e),
             );
         } else {
-            let _ = crate::render::attach_bumpers_if_enabled(
+            crate::render::attach_bumpers_if_enabled(
                 &highlights_path,
                 config.bumper_config.as_ref(),
                 false, // 16:9 альбомный пресет бамперов
                 &video_path,
                 &app_handle,
-            ).await;
+                cancel_rx.resubscribe(),
+            ).await?;
             let h_start = selected_intervals.first().map(|s| s.0).unwrap_or(0.0);
             let h_end = selected_intervals.last().map(|s| s.1).unwrap_or(video_duration);
             exported_smm_targets.push((highlights_path.clone(), h_start, h_end, "highlights".to_string()));
@@ -1610,13 +1615,14 @@ pub async fn run_pipeline(
                 &format!("Предупреждение при монтаже разговорного видео: {}", e),
             );
         } else {
-            let _ = crate::render::attach_bumpers_if_enabled(
+            crate::render::attach_bumpers_if_enabled(
                 &talk_path,
                 config.bumper_config.as_ref(),
                 false, // 16:9 альбомный пресет бамперов
                 &video_path,
                 &app_handle,
-            ).await;
+                cancel_rx.resubscribe(),
+            ).await?;
             exported_smm_targets.push((talk_path.clone(), 0.0, video_duration, "talk_video".to_string()));
             generated_clips.push(talk_path);
         }

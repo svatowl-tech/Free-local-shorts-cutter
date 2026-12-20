@@ -367,11 +367,16 @@ async fn probe_has_audio_stream(video_path: &Path, app_handle: &AppHandle) -> bo
     };
 
     let mut output = String::new();
-    while let Some(event) = rx.recv().await {
-        if let CommandEvent::Stderr(bytes) = event {
-            output.push_str(&String::from_utf8_lossy(&bytes));
+    let read_fut = async {
+        while let Some(event) = rx.recv().await {
+            if let CommandEvent::Stderr(bytes) = event {
+                output.push_str(&String::from_utf8_lossy(&bytes));
+            } else if matches!(event, CommandEvent::Terminated(_) | CommandEvent::Error(_)) {
+                break;
+            }
         }
-    }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), read_fut).await;
     let _ = child.kill();
 
     output.contains("Audio:")
@@ -400,11 +405,16 @@ pub async fn probe_audio_duration(audio_path: &Path, app_handle: &AppHandle) -> 
     };
 
     let mut output = String::new();
-    while let Some(event) = rx.recv().await {
-        if let CommandEvent::Stderr(bytes) = event {
-            output.push_str(&String::from_utf8_lossy(&bytes));
+    let read_fut = async {
+        while let Some(event) = rx.recv().await {
+            if let CommandEvent::Stderr(bytes) = event {
+                output.push_str(&String::from_utf8_lossy(&bytes));
+            } else if matches!(event, CommandEvent::Terminated(_) | CommandEvent::Error(_)) {
+                break;
+            }
         }
-    }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), read_fut).await;
     let _ = child.kill();
 
     if let Some(pos) = output.find("Duration: ") {
@@ -501,11 +511,14 @@ async fn extract_best_last_frame_png(
             .args(args)
             .spawn()
         {
-            while let Some(ev) = rx.recv().await {
-                if matches!(ev, CommandEvent::Terminated(_)) {
-                    break;
+            let wait_fut = async {
+                while let Some(ev) = rx.recv().await {
+                    if matches!(ev, CommandEvent::Terminated(_) | CommandEvent::Error(_)) {
+                        break;
+                    }
                 }
-            }
+            };
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), wait_fut).await;
             let _ = child.kill();
         }
 
@@ -570,11 +583,14 @@ async fn extract_best_last_frame_png(
         .args(args)
         .spawn()
     {
-        while let Some(ev) = rx.recv().await {
-            if matches!(ev, CommandEvent::Terminated(_)) {
-                break;
+        let wait_fut = async {
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, CommandEvent::Terminated(_) | CommandEvent::Error(_)) {
+                    break;
+                }
             }
-        }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), wait_fut).await;
         let _ = child.kill();
     }
 
@@ -772,17 +788,22 @@ pub async fn render_single_bumper_video(
 
                 let mut exit_code = None;
                 let mut stderr_log = String::new();
-                while let Some(event) = rx.recv().await {
-                    match event {
-                        CommandEvent::Stderr(bytes) => {
-                            stderr_log.push_str(&String::from_utf8_lossy(&bytes));
+                let wait_fut = async {
+                    while let Some(event) = rx.recv().await {
+                        match event {
+                            CommandEvent::Stderr(bytes) => {
+                                stderr_log.push_str(&String::from_utf8_lossy(&bytes));
+                            }
+                            CommandEvent::Terminated(payload) => {
+                                exit_code = payload.code;
+                                break;
+                            }
+                            _ => {}
                         }
-                        CommandEvent::Terminated(payload) => {
-                            exit_code = payload.code;
-                            break;
-                        }
-                        _ => {}
                     }
+                };
+                if tokio::time::timeout(std::time::Duration::from_secs(90), wait_fut).await.is_err() {
+                    stderr_log.push_str("\nТаймаут FFmpeg (90с)");
                 }
                 let _ = child.kill();
 
@@ -1093,17 +1114,22 @@ pub async fn render_single_bumper_video(
 
     let mut exit_code = None;
     let mut stderr_log = String::new();
-    while let Some(event) = rx.recv().await {
-        match event {
-            CommandEvent::Stderr(bytes) => {
-                stderr_log.push_str(&String::from_utf8_lossy(&bytes));
+    let wait_fut = async {
+        while let Some(event) = rx.recv().await {
+            match event {
+                CommandEvent::Stderr(bytes) => {
+                    stderr_log.push_str(&String::from_utf8_lossy(&bytes));
+                }
+                CommandEvent::Terminated(payload) => {
+                    exit_code = payload.code;
+                    break;
+                }
+                _ => {}
             }
-            CommandEvent::Terminated(payload) => {
-                exit_code = payload.code;
-                break;
-            }
-            _ => {}
         }
+    };
+    if tokio::time::timeout(std::time::Duration::from_secs(90), wait_fut).await.is_err() {
+        stderr_log.push_str("\nТаймаут FFmpeg при рендере заставки (90с)");
     }
     let _ = child.kill();
 

@@ -210,7 +210,7 @@ pub async fn render_clips_from_fragments(
         }
     }
 
-    let cancel_rx = state.cancel_tx.subscribe();
+    let mut cancel_rx = state.cancel_tx.subscribe();
 
     // 1. Получаем готовые субтитры из папки проекта (или создаем их, если пользователь сразу нажал экспорт в ручном режиме)
     let project_srt = crate::whisper::get_project_srt_path(&video_buf);
@@ -301,6 +301,19 @@ pub async fn render_clips_from_fragments(
     let total_fragments = fragments.len().max(1);
 
     for (i, frag) in fragments.iter().enumerate() {
+        if cancel_rx.try_recv().is_ok() {
+            return Err(AppError::Pipeline("Экспорт клипов отменён пользователем.".to_string()));
+        }
+        if !frag.start.is_finite() || !frag.end.is_finite() || frag.end <= frag.start {
+            crate::logger::emit_log(
+                &app,
+                "Render",
+                "warn",
+                &format!("Пропуск некорректного фрагмента #{}: [{:?} .. {:?}]", i + 1, frag.start, frag.end),
+            );
+            continue;
+        }
+
         let pct = 50.0 + ((i as f64 + 1.0) / total_fragments as f64) * 44.0;
         let _ = app.emit("pipeline-progress", crate::pipeline::orchestrator::PipelineProgressPayload { 
             percent: pct, 
@@ -351,13 +364,14 @@ pub async fn render_clips_from_fragments(
             cancel_rx.resubscribe()
         ).await?;
 
-        let _ = crate::render::attach_bumpers_if_enabled(
+        crate::render::attach_bumpers_if_enabled(
             &clip_path,
             config.bumper_config.as_ref(),
             config.vertical_format,
             &video_buf,
             &app,
-        ).await;
+            cancel_rx.resubscribe(),
+        ).await?;
 
         exported_smm_targets.push((clip_path.clone(), actual_start, actual_end, "shorts".to_string()));
         generated_clips.push(clip_path.to_string_lossy().to_string());
@@ -395,13 +409,14 @@ pub async fn render_clips_from_fragments(
             app.clone(),
             cancel_rx.resubscribe(),
         ).await {
-            let _ = crate::render::attach_bumpers_if_enabled(
+            crate::render::attach_bumpers_if_enabled(
                 &highlights_path,
                 config.bumper_config.as_ref(),
                 false, // 16:9 альбомный пресет бамперов
                 &video_buf,
                 &app,
-            ).await;
+                cancel_rx.resubscribe(),
+            ).await?;
             let h_start = fragments.first().map(|f| f.start).unwrap_or(0.0);
             let h_end = fragments.last().map(|f| f.end).unwrap_or(180.0);
             exported_smm_targets.push((highlights_path.clone(), h_start, h_end, "highlights".to_string()));
@@ -431,13 +446,14 @@ pub async fn render_clips_from_fragments(
             app.clone(),
             cancel_rx.resubscribe(),
         ).await {
-            let _ = crate::render::attach_bumpers_if_enabled(
+            crate::render::attach_bumpers_if_enabled(
                 &talk_path,
                 config.bumper_config.as_ref(),
                 false, // 16:9 альбомный пресет бамперов
                 &video_buf,
                 &app,
-            ).await;
+                cancel_rx.resubscribe(),
+            ).await?;
             let max_end = srt_fragments.last().map(|s| s.end).unwrap_or(180.0);
             exported_smm_targets.push((talk_path.clone(), 0.0, max_end, "talk_video".to_string()));
             generated_clips.push(talk_path.to_string_lossy().to_string());

@@ -59,14 +59,24 @@ pub struct BoundaryRefinementStats {
     pub max_shift_sec: f64,
 }
 
+#[inline]
+fn safe_clamp_f64(val: f64, lo: f64, hi: f64) -> f64 {
+    let min_v = if lo.is_finite() { lo } else { 0.0 };
+    let max_v = if hi.is_finite() { hi.max(min_v) } else { min_v };
+    if !val.is_finite() {
+        return min_v;
+    }
+    val.clamp(min_v, max_v)
+}
+
 impl AudioEnergyProfile {
     /// Возвращает индекс 20-мс фрейма для заданной секунды
     #[inline]
     pub fn time_to_idx(&self, t_sec: f64) -> usize {
-        if self.rms_db.is_empty() || t_sec <= 0.0 {
+        if self.rms_db.is_empty() || !t_sec.is_finite() || !self.step_sec.is_finite() || self.step_sec <= 0.0 || t_sec <= 0.0 {
             return 0;
         }
-        let idx = (t_sec / self.step_sec).round() as usize;
+        let idx = (t_sec / self.step_sec).round().max(0.0) as usize;
         idx.min(self.rms_db.len().saturating_sub(1))
     }
 
@@ -637,11 +647,18 @@ pub fn refine_clip_bounds_by_audio(
     min_clip_dur: f64,
     max_clip_dur: f64,
 ) -> (f64, f64, bool, bool) {
-    if profile.rms_db.len() < 25 || raw_end <= raw_start + 1.0 {
+    if profile.rms_db.len() < 25
+        || !raw_start.is_finite()
+        || !raw_end.is_finite()
+        || !profile.duration_sec.is_finite()
+        || raw_end <= raw_start + 1.0
+    {
         return (raw_start, raw_end, false, false);
     }
 
-    let max_shift = max_shift_sec.clamp(0.15, 2.5);
+    let max_shift = safe_clamp_f64(max_shift_sec, 0.15, 2.5);
+    let safe_min_clip_dur = if min_clip_dur.is_finite() { min_clip_dur.max(1.0) } else { 4.0 };
+    let safe_max_clip_dur = if max_clip_dur.is_finite() { max_clip_dur.max(safe_min_clip_dur) } else { (raw_end - raw_start).max(10.0) };
 
     // Определяем первую и последнюю реплики внутри клипа (если есть субтитры), чтобы знать безопасные границы соседних чужих фраз
     let first_cue_idx = fragments
@@ -653,22 +670,31 @@ pub fn refine_clip_bounds_by_audio(
 
     // --- 1. ВЫРАВНИВАНИЕ НАЧАЛА КЛИПА (`new_start`) ---
     let mut min_allowed_start = (raw_start - max_shift).max(0.0);
-    let mut max_allowed_start = (raw_start + max_shift.min(0.45)).min(raw_end - min_clip_dur.max(3.5));
+    let max_start_cap = (raw_end - safe_min_clip_dur.max(3.5)).max(min_allowed_start);
+    let mut max_allowed_start = (raw_start + max_shift.min(0.45)).min(max_start_cap).max(min_allowed_start);
 
     if let Some(f_idx) = first_cue_idx {
         let first_cue = &fragments[f_idx];
         // Не сдвигаем старт позже, чем за 0.08с до начала первой реплики клипа,
-        // и разрешаем откат до 1.15с до первой реплики (если голос стартовал раньше таймкода Whisper), но не задевая предыдущую фразу
-        max_allowed_start = max_allowed_start.min((first_cue.start - 0.08).max(raw_start));
-        min_allowed_start = min_allowed_start.max((first_cue.start - max_shift.min(1.15)).max(0.0));
+        // и разрешаем откат до 1.15с до первой реплики (если голос стартовал раньше таймкода Whisper),
+        // не выталкивая минимальную границу вправо за исходный raw_start (иначе короткие паузы перед репликой инвертируют min > max).
+        if first_cue.start.is_finite() {
+            max_allowed_start = max_allowed_start.min((first_cue.start - 0.08).max(raw_start));
+            min_allowed_start = min_allowed_start.max((first_cue.start - max_shift.min(1.15)).max(0.0).min(raw_start));
 
-        if f_idx > 0 {
-            let prev_cue = &fragments[f_idx - 1];
-            let gap_before = (first_cue.start - prev_cue.end).max(0.0);
-            if gap_before <= max_shift + 0.5 {
-                min_allowed_start = min_allowed_start.max((prev_cue.end + 0.04).min(raw_start));
+            if f_idx > 0 {
+                let prev_cue = &fragments[f_idx - 1];
+                if prev_cue.end.is_finite() {
+                    let gap_before = (first_cue.start - prev_cue.end).max(0.0);
+                    if gap_before <= max_shift + 0.5 {
+                        min_allowed_start = min_allowed_start.max((prev_cue.end + 0.04).min(raw_start));
+                    }
+                }
             }
         }
+    }
+    if max_allowed_start < min_allowed_start {
+        max_allowed_start = min_allowed_start;
     }
 
     let raw_start_idx = profile.time_to_idx(raw_start);
@@ -693,32 +719,45 @@ pub fn refine_clip_bounds_by_audio(
         )
     } else {
         // В точке `raw_start` относительно тихо — даём 140 мс предзапаса перед взрывным согласным и находим чистую тишину
-        let local_min_bound = (raw_start - max_shift.min(0.60)).max(min_allowed_start);
-        let safe_target = (raw_start - 0.14).clamp(local_min_bound, max_allowed_start);
+        let local_min_bound = (raw_start - max_shift.min(0.60))
+            .max(min_allowed_start)
+            .min(max_allowed_start);
+        let safe_target = safe_clamp_f64(raw_start - 0.14, local_min_bound, max_allowed_start);
         find_cleanest_quiet_point(profile, safe_target, local_min_bound, max_allowed_start)
     };
 
     // --- 2. ВЫРАВНИВАНИЕ КОНЦА КЛИПА (`new_end`) ---
-    let mut min_allowed_end = (raw_end - max_shift.min(0.12)).max(new_start + min_clip_dur.max(4.0));
+    let mut min_allowed_end = (raw_end - max_shift.min(0.12)).max(new_start + safe_min_clip_dur.max(4.0));
     let mut max_allowed_end = (raw_end + max_shift)
         .min(profile.duration_sec)
-        .min(new_start + max_clip_dur + 3.8);
+        .min(new_start + safe_max_clip_dur + 3.8);
 
     if let Some(l_idx) = last_cue_idx {
         let last_cue = &fragments[l_idx];
         // Никогда не отступаем назад внутрь последнего слова субтитра (`last_cue.end - 0.02`),
         // а вперед разрешаем договорить хвост фразы до `last_cue.end + 1.35с`!
-        min_allowed_end = min_allowed_end.max(last_cue.start + 0.65).max(last_cue.end - 0.02);
-        max_allowed_end = max_allowed_end.min((last_cue.end + max_shift.min(1.35)).min(profile.duration_sec));
+        if last_cue.start.is_finite() && last_cue.end.is_finite() {
+            min_allowed_end = min_allowed_end
+                .max(last_cue.start + 0.65)
+                .max(last_cue.end - 0.02)
+                .min(profile.duration_sec);
+            max_allowed_end = max_allowed_end.min((last_cue.end + max_shift.min(1.35)).min(profile.duration_sec));
 
-        if l_idx + 1 < fragments.len() {
-            let next_cue = &fragments[l_idx + 1];
-            let gap_after = (next_cue.start - last_cue.end).max(0.0);
-            if gap_after >= 0.12 {
-                // Строго не залезаем на начало следующей реплики, но оставляем запас до `next_cue.start - 0.03`
-                max_allowed_end = max_allowed_end.min((next_cue.start - 0.03).max(last_cue.end + 0.06));
+            if l_idx + 1 < fragments.len() {
+                let next_cue = &fragments[l_idx + 1];
+                if next_cue.start.is_finite() {
+                    let gap_after = (next_cue.start - last_cue.end).max(0.0);
+                    if gap_after >= 0.12 {
+                        // Строго не залезаем на начало следующей реплики, но оставляем запас до `next_cue.start - 0.03`
+                        max_allowed_end = max_allowed_end.min((next_cue.start - 0.03).max(last_cue.end + 0.06));
+                    }
+                }
             }
         }
+    }
+    min_allowed_end = min_allowed_end.min(profile.duration_sec);
+    if max_allowed_end < min_allowed_end {
+        max_allowed_end = min_allowed_end;
     }
 
     let raw_end_idx = profile.time_to_idx(raw_end);
@@ -746,15 +785,20 @@ pub fn refine_clip_bounds_by_audio(
             local_end_valley_db,
         )
     } else {
-        let safe_forward_min = min_allowed_end.max(raw_end - 0.04);
+        let safe_forward_min = min_allowed_end.max(raw_end - 0.04).min(max_allowed_end);
         let local_max_bound = (raw_end + max_shift.min(0.65)).min(max_allowed_end).max(safe_forward_min);
-        find_cleanest_quiet_point(profile, (raw_end + 0.12).min(local_max_bound), safe_forward_min, local_max_bound)
+        find_cleanest_quiet_point(
+            profile,
+            safe_clamp_f64(raw_end + 0.12, safe_forward_min, local_max_bound),
+            safe_forward_min,
+            local_max_bound,
+        )
     };
 
     let final_start = (new_start * 100.0).round() / 100.0;
     let final_end = (new_end * 100.0).round() / 100.0;
 
-    if final_end <= final_start + 3.0 {
+    if !final_start.is_finite() || !final_end.is_finite() || final_end <= final_start + 3.0 {
         return (raw_start, raw_end, false, false);
     }
 
@@ -985,7 +1029,7 @@ pub fn refine_speech_intervals_by_silence(
 
     for idx in 0..intervals.len() {
         let (raw_s, raw_e) = intervals[idx];
-        if raw_e <= raw_s + 0.15 {
+        if !raw_s.is_finite() || !raw_e.is_finite() || raw_e <= raw_s + 0.15 {
             continue;
         }
 
@@ -1062,7 +1106,7 @@ pub fn extract_high_intensity_action_windows(
         return action_windows;
     }
 
-    let win_sec = target_dur.clamp(min_dur, max_dur);
+    let win_sec = safe_clamp_f64(target_dur, min_dur, max_dur);
     let win_frames = (win_sec / profile.step_sec).round().max(20.0) as usize;
     let step_frames = (2.5 / profile.step_sec).round().max(5.0) as usize;
 
@@ -1330,9 +1374,9 @@ pub fn compute_vocal_emotion_metrics(
     let hook_energy_score = (hook_peak_norm * 0.60 + hook_active_ratio * 0.40).clamp(0.0, 1.0);
 
     // 4. Оценка Панчлайна (финальные 32% длительности клипа, от 2.5 до 5.5 сек до конца)
-    let punch_win = (dur * 0.32).clamp(2.5, 5.5);
+    let punch_win = safe_clamp_f64(dur * 0.32, 2.5, 5.5);
     let punch_start_sec = (end_sec - punch_win).max(start_sec);
-    let p_start_idx = profile.time_to_idx(punch_start_sec).clamp(s_idx, e_idx.saturating_sub(1));
+    let p_start_idx = profile.time_to_idx(punch_start_sec).clamp(s_idx, e_idx.saturating_sub(1).max(s_idx));
     let punch_slice = &profile.rms_db[p_start_idx..=e_idx];
     let punch_max_db = punch_slice.iter().copied().fold(-90.0f32, f32::max);
     let punch_loud_cnt = punch_slice

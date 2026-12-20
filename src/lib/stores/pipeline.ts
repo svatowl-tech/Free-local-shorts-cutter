@@ -153,19 +153,31 @@ function loadInitialConfig(): PipelineConfig {
   }
 }
 
-// Безопасная обертка регистрации слушателя Tauri с таймаутом (не блокирует конвейер)
-async function safeListen<T>(
+// Безопасная обертка регистрации слушателя Tauri с таймаутом (не блокирует конвейер и не оставляет осиротевших подписок)
+async function safeListen(
   registerFn: () => Promise<() => void>,
   label: string
 ): Promise<() => void> {
   try {
+    let timedOut = false;
+    const regPromise = registerFn().then((unlisten) => {
+      if (timedOut) {
+        try {
+          unlisten();
+        } catch {
+          // ignore
+        }
+      }
+      return unlisten;
+    });
     const timeoutPromise = new Promise<() => void>((resolve) => {
       setTimeout(() => {
+        timedOut = true;
         console.warn(`[IPC] Таймаут подписки на событие ${label}, продолжаем запуск...`);
         resolve(() => {});
       }, 2000);
     });
-    return await Promise.race([registerFn(), timeoutPromise]);
+    return await Promise.race([regPromise, timeoutPromise]);
   } catch (e) {
     console.warn(`[IPC] Не удалось подписаться на событие ${label}:`, e);
     return () => {};
@@ -188,6 +200,37 @@ const createPipelineStore = () => {
     detailedLogs: []
   });
   const { subscribe, set, update } = store;
+
+  let activeRunToken = 0;
+  let activeUnlisteners: Array<() => void> = [];
+
+  const cleanupActiveListeners = () => {
+    const list = activeUnlisteners.splice(0, activeUnlisteners.length);
+    for (const unlisten of list) {
+      try {
+        unlisten();
+      } catch {
+        // ignore already detached listener
+      }
+    }
+  };
+
+  const trackListen = async (
+    registerFn: () => Promise<() => void>,
+    label: string,
+    runToken: number
+  ): Promise<void> => {
+    const unlisten = await safeListen(registerFn, label);
+    if (runToken !== activeRunToken) {
+      try {
+        unlisten();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    activeUnlisteners.push(unlisten);
+  };
 
   const formatLocalTimestamp = (): string => {
     const now = new Date();
@@ -509,6 +552,8 @@ const createPipelineStore = () => {
       update(s => ({ ...s, error }));
     },
     cancelPipeline: async () => {
+      activeRunToken += 1;
+      cleanupActiveListeners();
       try {
         await ipcCancelPipeline();
       } catch (err: unknown) {
@@ -639,19 +684,23 @@ const createPipelineStore = () => {
         return generatedClips;
       }
 
+      const runToken = ++activeRunToken;
+      cleanupActiveListeners();
+
       let lastFfmpegPct = -10;
       let lastWhisperPct = -10;
       let lastRenderPct = -10;
 
       try {
-        const unlistenPipelineLog = await safeListen(
+        await trackListen(
           () => onPipelineLog((p) => {
             appendLog({ message: p.message, stage: p.stage, level: p.level, timestamp: p.timestamp });
           }),
-          'pipeline-log'
+          'pipeline-log',
+          runToken
         );
 
-        const unlistenFfmpeg = await safeListen(
+        await trackListen(
           () => onFfmpegProgress((payload) => {
             update(s => ({
               ...s,
@@ -672,10 +721,11 @@ const createPipelineStore = () => {
               addLog(`FFmpeg: Извлечение аудио ${rounded}%`);
             }
           }),
-          'ffmpeg-progress'
+          'ffmpeg-progress',
+          runToken
         );
 
-        const unlistenWhisper = await safeListen(
+        await trackListen(
           () => onWhisperProgress((payload) => {
             const stageLabel = payload.stage === 'cached'
               ? 'Используются готовые субтитры проекта'
@@ -700,10 +750,11 @@ const createPipelineStore = () => {
               addLog(`Whisper: ${stageLabel} - ${rounded}%`);
             }
           }),
-          'whisper-progress'
+          'whisper-progress',
+          runToken
         );
 
-        const unlistenRender = await safeListen(
+        await trackListen(
           () => onRenderProgress((payload) => {
             update(s => ({
               ...s,
@@ -726,10 +777,11 @@ const createPipelineStore = () => {
               addLog(`Рендеринг: ${payload.stage} - ${rounded}%`);
             }
           }),
-          'render-progress'
+          'render-progress',
+          runToken
         );
 
-        const unlistenPipeline = await safeListen(
+        await trackListen(
           () => onPipelineProgress((payload) => {
             update(s => ({
               ...s,
@@ -737,16 +789,18 @@ const createPipelineStore = () => {
               percentage: 60 + Math.round(payload.percent * 0.1)
             }));
           }),
-          'pipeline-progress'
+          'pipeline-progress',
+          runToken
         );
 
-        const unlistenSmm = await safeListen(
+        await trackListen(
           () => onSmmMetadataGenerated((payload) => {
             if (Array.isArray(payload) && payload.length > 0) {
               update(s => ({ ...s, smmMetadata: payload }));
             }
           }),
-          'smm-metadata-generated'
+          'smm-metadata-generated',
+          runToken
         );
 
         const formattedFragments = fragments.map(f => ({ start: f.start, end: f.end }));
@@ -762,33 +816,34 @@ const createPipelineStore = () => {
           update(s => ({ ...s, smmMetadata: diskSmm }));
         }
 
-        unlistenPipelineLog();
-        unlistenFfmpeg();
-        unlistenWhisper();
-        unlistenRender();
-        unlistenPipeline();
-        unlistenSmm();
-
-        update(s => ({
-          ...s,
-          status: 'completed',
-          currentStage: 'Экспорт клипов и описаний успешно завершен!',
-          percentage: 100,
-          clips: clipPaths
-        }));
-        addLog(`Экспорт успешно завершен! Сгенерировано клипов: ${clipPaths.length}`);
+        if (runToken === activeRunToken) {
+          update(s => ({
+            ...s,
+            status: 'completed',
+            currentStage: 'Экспорт клипов и описаний успешно завершен!',
+            percentage: 100,
+            clips: clipPaths
+          }));
+          addLog(`Экспорт успешно завершен! Сгенерировано клипов: ${clipPaths.length}`);
+        }
         return clipPaths;
 
       } catch (err: unknown) {
-        const errorMsg = formatErrorMessage(err);
-        update(s => ({
-          ...s,
-          status: 'failed',
-          currentStage: 'Ошибка при экспорте клипов',
-          error: errorMsg
-        }));
-        addLog(`ОШИБКА ЭКСПОРТА: ${errorMsg}`, 'Pipeline', 'error');
+        if (runToken === activeRunToken) {
+          const errorMsg = formatErrorMessage(err);
+          update(s => ({
+            ...s,
+            status: 'failed',
+            currentStage: 'Ошибка при экспорте клипов',
+            error: errorMsg
+          }));
+          addLog(`ОШИБКА ЭКСПОРТА: ${errorMsg}`, 'Pipeline', 'error');
+        }
         return [];
+      } finally {
+        if (runToken === activeRunToken) {
+          cleanupActiveListeners();
+        }
       }
     },
     exportAndRenderClips: async (fragments: Fragment[]) => {
@@ -838,21 +893,25 @@ const createPipelineStore = () => {
       }));
       addLog('Запуск профессионального видео-пайплайна в Rust-конвейере...');
 
+      const runToken = ++activeRunToken;
+      cleanupActiveListeners();
+
       let lastFfmpegPct = -10;
       let lastWhisperPct = -10;
       let lastRenderPct = -10;
 
       try {
         // Подключаем сквозной сбор всех логов stdout/stderr бэкенда
-        const unlistenPipelineLog = await safeListen(
+        await trackListen(
           () => onPipelineLog((p) => {
             appendLog({ message: p.message, stage: p.stage, level: p.level, timestamp: p.timestamp });
           }),
-          'pipeline-log'
+          'pipeline-log',
+          runToken
         );
 
         // Подключаем слушатели событий прогресса Tauri
-        const unlistenFfmpeg = await safeListen(
+        await trackListen(
           () => onFfmpegProgress((payload) => {
             update(s => ({
               ...s,
@@ -873,10 +932,11 @@ const createPipelineStore = () => {
               addLog(`FFmpeg: Прогресс ${rounded}% (Осталось ${Math.max(0, Math.round(payload.duration - payload.current_time))} сек)`);
             }
           }),
-          'ffmpeg-progress'
+          'ffmpeg-progress',
+          runToken
         );
 
-        const unlistenWhisper = await safeListen(
+        await trackListen(
           () => onWhisperProgress((payload) => {
             update(s => ({
               ...s,
@@ -896,10 +956,11 @@ const createPipelineStore = () => {
               addLog(`Whisper [${payload.stage}]: Распознано ${rounded}%`);
             }
           }),
-          'whisper-progress'
+          'whisper-progress',
+          runToken
         );
 
-        const unlistenAnalyzer = await safeListen(
+        await trackListen(
           () => onAnalyzerProgress((payload) => {
             update(s => ({
               ...s,
@@ -917,10 +978,11 @@ const createPipelineStore = () => {
             }));
             addLog(`Анализ сцен: Шаг ${payload.stage} (${payload.current_frame}/${payload.total_frames})`);
           }),
-          'analyzer-progress'
+          'analyzer-progress',
+          runToken
         );
 
-        const unlistenPipeline = await safeListen(
+        await trackListen(
           () => onPipelineProgress((payload) => {
             update(s => ({
               ...s,
@@ -929,10 +991,11 @@ const createPipelineStore = () => {
             }));
             addLog(`Пайплайн [${payload.stage}]: Прогресс ${Math.round(payload.percent)}%`);
           }),
-          'pipeline-progress'
+          'pipeline-progress',
+          runToken
         );
 
-        const unlistenSuggested = await safeListen(
+        await trackListen(
           () => onSuggestedFragments((payload) => {
             if (payload.fragments && payload.fragments.length > 0) {
               const mapped = payload.fragments.map((f, idx) => ({
@@ -948,10 +1011,11 @@ const createPipelineStore = () => {
               addLog(`Получено ${mapped.length} фрагментов, предложенных ИИ${repairedCount > 0 ? ` (из них ${repairedCount} доработано на 2 круге)` : ''}.`);
             }
           }),
-          'suggested-fragments'
+          'suggested-fragments',
+          runToken
         );
 
-        const unlistenRender = await safeListen(
+        await trackListen(
           () => onRenderProgress((payload) => {
             update(s => ({
               ...s,
@@ -974,7 +1038,8 @@ const createPipelineStore = () => {
               addLog(`FFmpeg Рендеринг: ${payload.stage} - ${rounded}%`);
             }
           }),
-          'render-progress'
+          'render-progress',
+          runToken
         );
 
         // Защитная проверка для OpenAI API: гарантируем подгрузку сохраненного профиля из защищенного Rust-бэкенда
@@ -998,13 +1063,14 @@ const createPipelineStore = () => {
           }
         }
 
-        const unlistenSmm = await safeListen(
+        await trackListen(
           () => onSmmMetadataGenerated((payload) => {
             if (Array.isArray(payload) && payload.length > 0) {
               update(s => ({ ...s, smmMetadata: payload }));
             }
           }),
-          'smm-metadata-generated'
+          'smm-metadata-generated',
+          runToken
         );
 
         addLog(`Отправка IPC-запроса start_pipeline для файла: ${currentState.video.path}`, 'IPC', 'info');
@@ -1036,46 +1102,42 @@ const createPipelineStore = () => {
           }
         }
 
-        // Даем слушателям событий завершить чтение потока перед отпиской
-        setTimeout(() => {
-          unlistenPipelineLog();
-          unlistenFfmpeg();
-          unlistenWhisper();
-          unlistenAnalyzer();
-          unlistenPipeline();
-          unlistenSuggested();
-          unlistenRender();
-          unlistenSmm();
-        }, 1200);
-
-        if (currentState.config.mode === 'confirm') {
-          update(s => ({
-            ...s,
-            status: 'idle',
-            currentStage: 'Фрагменты готовы. Проверьте их на таймлайне и сохраните клипы',
-            percentage: 100
-          }));
-          addLog('ИИ завершил анализ. Фрагменты перенесены на таймлайн для подтверждения. Нажмите "Экспортировать клипы" после редактирования.');
-        } else {
-          update(s => ({
-            ...s,
-            status: 'completed',
-            currentStage: 'Успешно завершено!',
-            percentage: 100,
-            clips: result.clips || []
-          }));
-          addLog(`Работа завершена! Получено клипов: ${(result.clips || []).length}`);
+        if (runToken === activeRunToken) {
+          if (currentState.config.mode === 'confirm') {
+            update(s => ({
+              ...s,
+              status: 'idle',
+              currentStage: 'Фрагменты готовы. Проверьте их на таймлайне и сохраните клипы',
+              percentage: 100
+            }));
+            addLog('ИИ завершил анализ. Фрагменты перенесены на таймлайн для подтверждения. Нажмите "Экспортировать клипы" после редактирования.');
+          } else {
+            update(s => ({
+              ...s,
+              status: 'completed',
+              currentStage: 'Успешно завершено!',
+              percentage: 100,
+              clips: result.clips || []
+            }));
+            addLog(`Работа завершена! Получено клипов: ${(result.clips || []).length}`);
+          }
         }
 
       } catch (err: unknown) {
-        const errorMsg = formatErrorMessage(err);
-        update(s => ({
-          ...s,
-          status: 'failed',
-          currentStage: 'Ошибка обработки видео',
-          error: errorMsg
-        }));
-        addLog(`КРИТИЧЕСКАЯ ОШИБКА: ${errorMsg}`, 'Pipeline', 'error');
+        if (runToken === activeRunToken) {
+          const errorMsg = formatErrorMessage(err);
+          update(s => ({
+            ...s,
+            status: 'failed',
+            currentStage: 'Ошибка обработки видео',
+            error: errorMsg
+          }));
+          addLog(`КРИТИЧЕСКАЯ ОШИБКА: ${errorMsg}`, 'Pipeline', 'error');
+        }
+      } finally {
+        if (runToken === activeRunToken) {
+          cleanupActiveListeners();
+        }
       }
     },
     copyLogsToClipboard: async () => {

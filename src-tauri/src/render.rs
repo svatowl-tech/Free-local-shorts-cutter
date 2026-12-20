@@ -25,6 +25,16 @@ pub struct RenderProgressPayload {
     pub stage: String,
 }
 
+#[inline]
+fn safe_clamp_f64(val: f64, lo: f64, hi: f64) -> f64 {
+    let min_v = if lo.is_finite() { lo } else { 0.0 };
+    let max_v = if hi.is_finite() { hi.max(min_v) } else { min_v };
+    if !val.is_finite() {
+        return min_v;
+    }
+    val.clamp(min_v, max_v)
+}
+
 /// Определяет разрешение (ширину, высоту), длительность и наличие аудиодорожки у видеофайла через FFmpeg
 async fn probe_video_stream_info(
     video_path: &Path,
@@ -53,11 +63,16 @@ async fn probe_video_stream_info(
     };
 
     let mut stderr_out = String::new();
-    while let Some(event) = rx.recv().await {
-        if let CommandEvent::Stderr(bytes) = event {
-            stderr_out.push_str(&String::from_utf8_lossy(&bytes));
+    let probe_fut = async {
+        while let Some(event) = rx.recv().await {
+            if let CommandEvent::Stderr(bytes) = event {
+                stderr_out.push_str(&String::from_utf8_lossy(&bytes));
+            } else if matches!(event, CommandEvent::Terminated(_) | CommandEvent::Error(_)) {
+                break;
+            }
         }
-    }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), probe_fut).await;
     let _ = child.kill();
 
     let has_audio = stderr_out.contains("Audio:");
@@ -112,7 +127,11 @@ pub async fn attach_bumpers_if_enabled(
     is_vertical: bool,
     source_video_path: &Path,
     app_handle: &AppHandle,
+    mut cancel_rx: Receiver<()>,
 ) -> AppResult<()> {
+    if cancel_rx.try_recv().is_ok() {
+        return Err(AppError::Pipeline("Операция отменена пользователем.".to_string()));
+    }
     if !clip_path.exists() {
         return Ok(());
     }
@@ -738,16 +757,36 @@ pub async fn attach_bumpers_if_enabled(
 
     let mut exit_code = None;
     let mut stderr_log = String::new();
-    while let Some(event) = rx.recv().await {
-        match event {
-            CommandEvent::Stderr(bytes) => {
-                stderr_log.push_str(&String::from_utf8_lossy(&bytes));
+    let mux_fut = async {
+        while let Some(event) = rx.recv().await {
+            match event {
+                CommandEvent::Stderr(bytes) => {
+                    stderr_log.push_str(&String::from_utf8_lossy(&bytes));
+                }
+                CommandEvent::Terminated(payload) => {
+                    exit_code = payload.code;
+                    break;
+                }
+                _ => {}
             }
-            CommandEvent::Terminated(payload) => {
-                exit_code = payload.code;
-                break;
+        }
+    };
+    let timeout_fut = tokio::time::sleep(std::time::Duration::from_secs(120));
+    tokio::pin!(timeout_fut);
+
+    tokio::select! {
+        _ = mux_fut => {}
+        _ = cancel_rx.recv() => {
+            let _ = child.kill();
+            let _ = tokio::fs::remove_file(&temp_output).await;
+            for tmp_f in temp_bumper_files {
+                let _ = tokio::fs::remove_file(tmp_f).await;
             }
-            _ => {}
+            return Err(AppError::Pipeline("Операция отменена пользователем.".to_string()));
+        }
+        _ = &mut timeout_fut => {
+            let _ = child.kill();
+            stderr_log.push_str("\nПревышен таймаут FFmpeg (120с) при склейке заставок.");
         }
     }
     let _ = child.kill();
@@ -1094,8 +1133,20 @@ pub async fn render_clip(
     srt_path: Option<PathBuf>,
     config: RenderConfig,
     app_handle: AppHandle,
-    cancel_rx: Receiver<()>,
+    mut cancel_rx: Receiver<()>,
 ) -> AppResult<(f64, f64)> {
+    if cancel_rx.try_recv().is_ok() {
+        return Err(AppError::Pipeline("Отрисовка отменена пользователем.".to_string()));
+    }
+    if !start_sec.is_finite() || !duration_sec.is_finite() || duration_sec <= 0.1 {
+        return Err(AppError::Pipeline(format!(
+            "Некорректный диапазон клипа: start={:?}, duration={:?}",
+            start_sec, duration_sec
+        )));
+    }
+    let start_sec = start_sec.max(0.0);
+    let duration_sec = duration_sec.max(0.5);
+
     log::info!("Запуск рендеринга клипа: {}", output_path.display());
 
     // Гарантируем существование родительской папки для сохранения
@@ -1115,8 +1166,14 @@ pub async fn render_clip(
     let mut initial_crop_expr: Option<String> = None;
     let mut used_ratios: Vec<f64> = Vec::new();
     if config.vertical_format && framing_mode == "smart_crop" {
-        let (crop_x_expr, tracking_summary, track_ratios) =
-            build_dynamic_face_crop_expr(&video_path, start_sec, duration_sec, &app_handle).await;
+        let (crop_x_expr, tracking_summary, track_ratios) = build_dynamic_face_crop_expr(
+            &video_path,
+            start_sec,
+            duration_sec,
+            &app_handle,
+            cancel_rx.resubscribe(),
+        )
+        .await?;
         crate::logger::emit_log(
             &app_handle,
             "Render",
@@ -1262,12 +1319,16 @@ async fn extract_wav_and_10ms_frames(
         out_wav.to_string_lossy().to_string(),
     ]);
 
-    let output = ffmpeg
-        .env("PATH", crate::logger::build_sidecar_env_path(app_handle))
-        .args(args)
-        .output()
-        .await
-        .ok()?;
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        ffmpeg
+            .env("PATH", crate::logger::build_sidecar_env_path(app_handle))
+            .args(args)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
 
     if !output.status.success() || !out_wav.exists() {
         return None;
@@ -3110,15 +3171,20 @@ async fn build_dynamic_face_crop_expr(
     start_sec: f64,
     duration_sec: f64,
     app_handle: &AppHandle,
-) -> (String, String, Vec<f64>) {
+    mut cancel_rx: Receiver<()>,
+) -> AppResult<(String, String, Vec<f64>)> {
+    if cancel_rx.try_recv().is_ok() {
+        return Err(AppError::Pipeline("Отрисовка отменена пользователем.".to_string()));
+    }
+
     let default_expr = "min(max(0, iw*0.500 - (ih*(9/16))/2), iw-(ih*(9/16)))".to_string();
     let shell = app_handle.shell();
     let Ok(ffmpeg) = shell.sidecar("ffmpeg") else {
-        return (
+        return Ok((
             default_expr,
             "центр кадра 50.0% (дефолт)".to_string(),
             vec![0.50],
-        );
+        ));
     };
 
     let ts = SystemTime::now()
@@ -3128,13 +3194,13 @@ async fn build_dynamic_face_crop_expr(
     let temp_dir = std::env::temp_dir().join(format!(
         "vcp_track_{}_{}_{}",
         std::process::id(),
-        (start_sec * 10.0) as u64,
+        (start_sec.max(0.0) * 10.0) as u64,
         ts
     ));
     let _ = tokio::fs::create_dir_all(&temp_dir).await;
 
     let sample_fps = 2.0_f64; // каждые 0.5 секунды
-    let scan_dur = duration_sec.clamp(2.0, 30.0);
+    let scan_dur = safe_clamp_f64(duration_sec, 2.0, 30.0);
     let out_pattern = temp_dir.join("frame_%03d.bmp").to_string_lossy().to_string();
 
     let cmd = ffmpeg
@@ -3163,7 +3229,18 @@ async fn build_dynamic_face_crop_expr(
                 }
             }
         };
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(8), wait_frames).await;
+        let timeout_fut = tokio::time::sleep(std::time::Duration::from_secs(8));
+        tokio::pin!(timeout_fut);
+
+        tokio::select! {
+            _ = wait_frames => {}
+            _ = &mut timeout_fut => {}
+            _ = cancel_rx.recv() => {
+                let _ = child.kill();
+                let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+                return Err(AppError::Pipeline("Отрисовка отменена пользователем.".to_string()));
+            }
+        }
         let _ = child.kill();
     }
 
@@ -3188,11 +3265,11 @@ async fn build_dynamic_face_crop_expr(
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 
     if samples.is_empty() {
-        return (
+        return Ok((
             default_expr,
             "центр кадра 50.0% (дефолт)".to_string(),
             vec![0.50],
-        );
+        ));
     }
 
     let multi_face_frames = samples.iter().filter(|s| s.candidates.len() >= 2).count();
@@ -3200,11 +3277,11 @@ async fn build_dynamic_face_crop_expr(
 
     let segments = segment_and_smooth_camera_track(&samples, duration_sec);
     if segments.is_empty() {
-        return (
+        return Ok((
             default_expr,
             "центр кадра 50.0% (дефолт)".to_string(),
             vec![0.50],
-        );
+        ));
     }
 
     let mut track_ratios: Vec<f64> = Vec::new();
@@ -3235,7 +3312,7 @@ async fn build_dynamic_face_crop_expr(
             r * 100.0,
             multi_face_note
         );
-        return (expr, summary, track_ratios);
+        return Ok((expr, summary, track_ratios));
     }
 
     let ratio_expr = build_ffmpeg_piecewise_ratio_expr(&segments);
@@ -3273,7 +3350,7 @@ async fn build_dynamic_face_crop_expr(
         seg_descriptions.join(", ")
     );
 
-    (full_expr, summary, track_ratios)
+    Ok((full_expr, summary, track_ratios))
 }
 
 /// 2D-анализатор кадра 240x135 (BMP BGR24) с поддержкой нескольких лиц в кадре и детекцией активного говорящего:
@@ -3916,7 +3993,9 @@ fn resolve_multiface_shot_segments(
             if let Some((split_idx, spk_a, spk_b)) = best_split {
                 let target_a = if spk_a == 0 { primary_cluster_x } else { secondary_cluster_x };
                 let target_b = if spk_b == 0 { primary_cluster_x } else { secondary_cluster_x };
-                let split_t = slice[split_idx].rel_time.clamp(start_t + 1.5, end_t - 1.5);
+                let lo_split = (start_t + 1.5).min(end_t);
+                let hi_split = (end_t - 1.5).max(lo_split);
+                let split_t = safe_clamp_f64(slice[split_idx].rel_time, lo_split, hi_split);
 
                 return vec![
                     CameraSegment {
