@@ -97,7 +97,7 @@ pub async fn run_pipeline(
     video_path: PathBuf,
     config: PipelineConfig,
     app_handle: AppHandle,
-    cancel_rx: Receiver<()>,
+    mut cancel_rx: Receiver<()>,
 ) -> AppResult<(Vec<PathBuf>, Vec<crate::commands::FragmentDto>)> {
     let mut config = config;
     if config.bumper_config.as_ref().map(|b| !b.enabled).unwrap_or(true) {
